@@ -61,6 +61,11 @@ online_resolve_defaults() {
   TREE_SPEC="${TREE_SPEC:-0}"
   EVAL_PY="${EVAL_PY:-/path/to/speculators/scripts/evaluate/evaluate.py}"
   VENV_PY="${VENV_PY:-/path/to/venv/bin/python}"
+
+  # 本地回环绝不能走代理：evaluate.py 第一步就抓 http://127.0.0.1:${PORT}/metrics，
+  # 机器上若设了 http_proxy，请求会被代理拦成 503，所有任务直接 FAIL。
+  export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost"
+  export no_proxy="${no_proxy:+$no_proxy,}127.0.0.1,localhost"
 }
 
 ROWS=""
