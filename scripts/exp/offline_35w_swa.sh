@@ -7,7 +7,7 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]
 source "$(dirname "$SELF")/../lib/offline_core.sh"
 core_bg offline_35w_swa "$@"
 
-RESULTS_ROOT="${RESULTS_ROOT:-/path/to/work/offline_compare_results}"
+RESULTS_ROOT="${RESULTS_ROOT:-${WORK_ROOT}/offline_compare_results}"
 
 D35W="${D35W:-/path/to/drafts/35w}"
 DSWA="${DSWA:-/path/to/drafts/swa}"

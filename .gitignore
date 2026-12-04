@@ -24,4 +24,5 @@ online_results/
 # 本地路径覆盖（不要提交真实路径）
 .env
 .env.local
+env/*.env
 local_paths.sh

@@ -29,7 +29,7 @@ SPEC_MODE="${SPEC_MODE:-linear}"           # linear=纯链式 dspark（无树）
 MODE="${MODE:-bench}"
 REPEAT="${REPEAT:-1}"
 FORCE="${FORCE:-0}"
-ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"   # 1=开(默认)；0=关，用于验证「同实例第二遍漂移」根因
+ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-0}"   # 0=关(默认，保证可复现)；1=开
 BENCH_PY="${BENCH_PY:-$OFFLINE_LIB_DIR/../offline_tree_bench.py}"
 
 ROWS=""

@@ -60,9 +60,9 @@ CUDAGRAPH_MODE="FULL_DECODE_ONLY"
 # -- profiler ----------------------------------------------------------
 # 评测吞吐时建议 ENABLE_PROFILER=false（torch profiler 有开销会污染吞吐，且占磁盘）
 ENABLE_PROFILER="${ENABLE_PROFILER:-true}"
-# prefix caching：1=开（默认，与离线一致）；0=关（--no-enable-prefix-caching）
-# 关掉可验证「同实例第二遍漂移」是否由 prefix cache 命中引起。
-ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
+# prefix caching：0=关（默认，保证可复现）；1=开（--enable-prefix-caching）
+# 缓存命中会走不同的注意力计算路径，是「同实例第二遍漂移」的主要来源，评测口径上统一关掉。
+ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-0}"
 if [[ "$ENABLE_PREFIX_CACHING" == "1" ]]; then
   PREFIX_CACHE_ARGS=(--enable-prefix-caching)
 else

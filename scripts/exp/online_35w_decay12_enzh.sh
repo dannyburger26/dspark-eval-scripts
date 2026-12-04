@@ -7,17 +7,17 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]
 source "$(dirname "$SELF")/../lib/online_core.sh"
 core_bg online_35w_decay12_enzh "$@"
 
-RESULTS_ROOT="${RESULTS_ROOT:-/path/to/work/online_35w_enzh_results}"
+RESULTS_ROOT="${RESULTS_ROOT:-${WORK_ROOT}/online_35w_enzh_results}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-16}"
 MAX_CONCURRENCY="${MAX_CONCURRENCY:-16}"
 WARMUP_MODE="${WARMUP_MODE:-curl}"
 
-D35W="${D35W:-/path/to/drafts/35w-decay12}"
+D35W_DECAY12="${D35W_DECAY12:-/path/to/drafts/35w-decay12}"
 
 online_run_tasks <<TASKS
 # 草稿标签|草稿路径|数据集|条数|think
-35w_decay_12|$D35W|agent_telechat_en|59|true
-35w_decay_12|$D35W|agent_telechat_en|59|false
-35w_decay_12|$D35W|agent_telechat_zh|101|true
-35w_decay_12|$D35W|agent_telechat_zh|101|false
+35w_decay_12|$D35W_DECAY12|agent_telechat_en|59|true
+35w_decay_12|$D35W_DECAY12|agent_telechat_en|59|false
+35w_decay_12|$D35W_DECAY12|agent_telechat_zh|101|true
+35w_decay_12|$D35W_DECAY12|agent_telechat_zh|101|false
 TASKS

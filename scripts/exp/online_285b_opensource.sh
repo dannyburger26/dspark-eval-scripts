@@ -10,7 +10,7 @@ core_bg online_285b_opensource "$@"
 # ---- 服务器 2 的路径与配置 ----
 export MODEL_PATH="${MODEL_PATH:-/path/to/target-model-285b}"
 DATASET_DIR="${DATASET_DIR:-/path/to/datasets-285b-opensource}"
-RESULTS_ROOT="${RESULTS_ROOT:-/path/to/work/online_285b_opensource_results}"
+RESULTS_ROOT="${RESULTS_ROOT:-${WORK_ROOT}/online_285b_opensource_results}"
 EVAL_PY="${EVAL_PY:-/path/to/speculators/scripts/evaluate/evaluate.py}"
 VENV_PY="${VENV_PY:-/usr/local/python3.12.13/bin/python}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-196608}"   # 192k；285B BF16 16卡下 256k KV cache 放不下

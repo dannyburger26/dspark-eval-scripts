@@ -7,7 +7,7 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]
 source "$(dirname "$SELF")/../lib/online_core.sh"
 core_bg online_35w_swa "$@"
 
-RESULTS_ROOT="${RESULTS_ROOT:-/path/to/work/online_compare_results}"
+RESULTS_ROOT="${RESULTS_ROOT:-${WORK_ROOT}/online_compare_results}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-16}"
 MAX_CONCURRENCY="${MAX_CONCURRENCY:-16}"
 WARMUP_MODE="${WARMUP_MODE:-curl}"

@@ -42,7 +42,7 @@ SERVED_NAME="${SERVED_NAME:-xing4_0}"
 TARGET="${TARGET:-http://127.0.0.1:${PORT}/v1}"
 TREE_SPEC="${TREE_SPEC:-0}"                    # 服务器2 无树投机
 ENABLE_PROFILER="${ENABLE_PROFILER:-false}"
-ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"   # 1=开(默认)；0=关，用于验证「同实例第二遍漂移」根因
+ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-0}"   # 0=关(默认，保证可复现)；1=开
 EVAL_PY="${EVAL_PY:-/path/to/speculators/scripts/evaluate/evaluate.py}"
 VENV_PY="${VENV_PY:-/path/to/venv/bin/python}"
 

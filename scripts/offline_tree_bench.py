@@ -93,8 +93,9 @@ NUM_PROMPTS = int(os.environ.get("NUM_PROMPTS", "300"))
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "2048"))   # bench 生成上限；对齐在线时按需调大（如 4096）
 MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "131072"))   # 上下文上限；256k 模型设 262144
 RESULTS_DIR = os.environ.get("RESULTS_DIR", "./offline_results")
-# prefix caching：1=开(默认，与在线一致)；0=关，用于验证「同实例第二遍漂移」是否由缓存命中引起
-ENABLE_PREFIX_CACHING = os.environ.get("ENABLE_PREFIX_CACHING", "1") == "1"
+# prefix caching：0=关(默认，保证可复现)；1=开。缓存命中会走不同的注意力计算路径，
+# 是「同实例第二遍漂移」的主要来源，评测口径上统一关掉。
+ENABLE_PREFIX_CACHING = os.environ.get("ENABLE_PREFIX_CACHING", "0") == "1"
 
 # 两个独立功能（参考 scripts/bench.sh 的 bench / profile 分离）：
 #   MODE=bench    默认：跑 AL + 正确率（不 profile）
