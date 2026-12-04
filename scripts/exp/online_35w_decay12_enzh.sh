@@ -8,6 +8,8 @@ source "$(dirname "$SELF")/../lib/online_core.sh"
 core_bg online_35w_decay12_enzh "$@"
 
 RESULTS_ROOT="${RESULTS_ROOT:-${WORK_ROOT}/online_35w_enzh_results}"
+# 并发16：用于复现「并发16」那张表。
+# 注意：并发>1 会引入 ~1.7% 调度噪声；要 AL 权威/可复现请显式传 MAX_NUM_SEQS=1 MAX_CONCURRENCY=1
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-16}"
 MAX_CONCURRENCY="${MAX_CONCURRENCY:-16}"
 WARMUP_MODE="${WARMUP_MODE:-curl}"

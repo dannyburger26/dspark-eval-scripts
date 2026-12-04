@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 实验：285B 主模型（服务器2），think 开 × 13 个开源数据集，并发16，在线。
+# 实验：285B 主模型（服务器2），think 开 × 13 个开源数据集，单请求串行，在线。
 #   用法：bash scripts/exp/online_285b_opensource.sh bg
 set -euo pipefail
 
@@ -16,10 +16,12 @@ VENV_PY="${VENV_PY:-/usr/local/python3.12.13/bin/python}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-196608}"   # 192k；285B BF16 16卡下 256k KV cache 放不下
 TREE_SPEC="${TREE_SPEC:-0}"                # 服务器2 vllm 不支持 tree_spec_config
 
-# ---- 并发16 + 在线 think ----
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-16}"
-MAX_CONCURRENCY="${MAX_CONCURRENCY:-16}"
-WARMUP_MODE="${WARMUP_MODE:-eval}"         # 16 并发预热（触发 batch-16 cudagraph）
+# ---- 单请求串行（AL 权威口径）+ 在线 think ----
+# 并发>1 会引入 ~1.7% 的调度噪声，AL 不可复现；prefix caching 由 core 默认关掉。
+# 要测吞吐/并发行为再显式传：MAX_NUM_SEQS=16 MAX_CONCURRENCY=16
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-1}"
+MAX_CONCURRENCY="${MAX_CONCURRENCY:-1}"
+WARMUP_MODE="${WARMUP_MODE:-eval}"         # evaluate.py 同数据集预热（触发 cudagraph）
 WARMUP_DATASET="${WARMUP_DATASET:-gsm8k}"
 
 D285="${D285:-/path/to/drafts/285b-swa-think}"
