@@ -23,10 +23,32 @@ if [[ -z "$_dsh_env" ]]; then
 fi
 if [[ -n "$_dsh_env" ]]; then
   [[ -f "$_dsh_env" ]] || { echo "[ERR] env 文件不存在: $_dsh_env" >&2; exit 1; }
-  set -a; . "$_dsh_env"; set +a
-  echo "[env] 已加载 $_dsh_env"
+  # 逐行解析：只补「未设置」的变量，命令行/环境里显式给的值优先（不被 env 文件覆盖）。
+  _dsh_n=0
+  while IFS= read -r _dsh_line || [[ -n "$_dsh_line" ]]; do
+    _dsh_line="${_dsh_line%%$'\r'}"
+    if [[ -z "$_dsh_line" || "${_dsh_line:0:1}" == "#" || "$_dsh_line" != *=* ]]; then
+      continue
+    fi
+    _dsh_key="${_dsh_line%%=*}"
+    _dsh_val="${_dsh_line#*=}"
+    _dsh_key="${_dsh_key#"${_dsh_key%%[![:space:]]*}"}"   # 去 key 前导空白
+    _dsh_key="${_dsh_key%"${_dsh_key##*[![:space:]]}"}"   # 去 key 尾随空白
+    if [[ -z "$_dsh_key" ]]; then
+      continue
+    fi
+    _dsh_val="${_dsh_val%%[[:space:]]#*}"                 # 去行内注释（空白+# 之后）
+    _dsh_val="${_dsh_val#"${_dsh_val%%[![:space:]]*}"}"   # 去 value 前导空白
+    _dsh_val="${_dsh_val%"${_dsh_val##*[![:space:]]}"}"   # 去 value 尾随空白
+    if [[ -n "${!_dsh_key+x}" ]]; then
+      continue                                            # 已显式设置，不覆盖
+    fi
+    export "$_dsh_key=$_dsh_val"
+    _dsh_n=$((_dsh_n + 1))
+  done < "$_dsh_env"
+  echo "[env] 已加载 ${_dsh_env}（新增 ${_dsh_n} 个变量；已显式设置的不覆盖）"
 fi
-unset _dsh_repo_root _dsh_env _dsh_cands
+unset _dsh_repo_root _dsh_env _dsh_cands _dsh_line _dsh_key _dsh_val _dsh_n
 
 # core_bg <日志前缀> <"$@">
 # 传了 bg 就 nohup 后台重跑自身并退出；否则直接返回（前台运行）。
