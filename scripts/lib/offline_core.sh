@@ -20,7 +20,7 @@ source "$OFFLINE_LIB_DIR/common.sh"
 # ---------------- 默认配置 ----------------
 WORK_ROOT="${WORK_ROOT:-/path/to/work}"
 DATASET_DIR="${DATASET_DIR:-/path/to/work/datasets}"
-RESULTS_ROOT="${RESULTS_ROOT:-/path/to/work/offline_results}"
+RESULTS_ROOT="${RESULTS_ROOT:-}"          # 留空：exp 脚本设自己的默认；都没设则 run_tasks 兜底
 NUM_SPEC="${NUM_SPEC:-7}"
 MAX_TOKENS="${MAX_TOKENS:-2048}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
@@ -79,6 +79,7 @@ offline_summarize() {
 
 # ---------------- 主流程 ----------------
 offline_run_tasks() {
+  RESULTS_ROOT="${RESULTS_ROOT:-${WORK_ROOT}/offline_results}"
   mkdir -p "$RESULTS_ROOT"
   ROWS="$RESULTS_ROOT/.rows.tsv"
   : > "$ROWS"
