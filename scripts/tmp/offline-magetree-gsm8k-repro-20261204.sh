@@ -76,16 +76,24 @@ echo "  期望 AL               = 8.102（best_first C=256） / 8.170（beam）"
 
 [[ "${DRY_RUN:-0}" == "1" ]] && { echo "[dry-run] 只打印口径，不跑"; exit 0; }
 
-# ---- 环境自检：vllm_ascend 必须带 best_first（patch 0030/0031）----
-V=$(python3 -c "import vllm_ascend, os; print(os.path.dirname(vllm_ascend.__file__))" 2>/dev/null || true)
-BF="$V/worker/v2/spec_decode/tree/best_first.py"
-if [[ -z "$V" || ! -f "$BF" ]]; then
-  echo "[ERR] 当前 vllm_ascend 没有 best_first.py（缺 patch 0030），无法复现 MageTree。" >&2
-  echo "      请在带补丁的环境里跑（之前离线评测用的容器）。" >&2
+# ---- 环境自检：vllm_ascend 必须带 best_first（MegaTree 补丁，分支 xing4-patches）----
+# 注意：import vllm_ascend 会往 stdout 打一堆 INFO 日志，必须用标记行把路径摘出来，
+# 否则 $V 会变成「日志+路径」多行文本，拼出来的路径是坏的（之前就因此误报过）。
+V=$(python3 -c "import vllm_ascend, os; print('DSH_VLLM_ASCEND_DIR=' + os.path.dirname(vllm_ascend.__file__))" 2>/dev/null \
+    | sed -n 's/^DSH_VLLM_ASCEND_DIR=//p' | tail -1)
+echo "== vllm_ascend =="
+echo "  ${V:-未找到}"
+if [[ -z "$V" ]]; then
+  echo "[ERR] 找不到 vllm_ascend" >&2
   exit 1
 fi
-echo "== vllm_ascend =="
-echo "  $V"
+BF=$(find "$V" -name "best_first.py" -print -quit 2>/dev/null || true)
+if [[ -z "$BF" ]]; then
+  echo "[ERR] ${V} 下没有 best_first.py（缺 MegaTree 补丁；只在 fork 的 xing4-patches 分支上有）" >&2
+  echo "      当前 tree 目录: $(ls "${V}/worker/v2/spec_decode/tree" 2>/dev/null | tr '\n' ' ')" >&2
+  exit 1
+fi
+echo "  best_first: ${BF}"
 grep -n "CANDIDATE_SIZE" "$BF" | head -3 || true
 
 # ---- 跑（precheck 失败 rc=3 时重试，与 bench_all_datasets.sh 一致）----
