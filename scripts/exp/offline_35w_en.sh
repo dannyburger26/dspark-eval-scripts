@@ -11,7 +11,7 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]
 source "$(dirname "$SELF")/../lib/offline_core.sh"
 core_bg offline_35w_en "$@"
 
-RESULTS_ROOT="${RESULTS_ROOT:-${WORK_ROOT}/offline_35w_en_results}"
+# 结果目录由 lib/paths.sh 的 run 目录统一接管（$RUN_RESULTS_DIR）；要固定旧位置再传 RESULTS_ROOT=...
 
 DRAFT_TAG="${DRAFT_TAG:-35w_decay_12}"
 D35W_DECAY12="${D35W_DECAY12:-/path/to/drafts/35w_16_16_48K_default_decay_12}"

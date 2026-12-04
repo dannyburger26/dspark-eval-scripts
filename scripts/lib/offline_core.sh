@@ -79,8 +79,9 @@ offline_summarize() {
 
 # ---------------- 主流程 ----------------
 offline_run_tasks() {
-  RESULTS_ROOT="${RESULTS_ROOT:-${WORK_ROOT}/offline_results}"
+  RESULTS_ROOT="${RESULTS_ROOT:-${RUN_RESULTS_DIR:-${WORK_ROOT}/offline_results}}"
   mkdir -p "$RESULTS_ROOT"
+  run_write_meta
   ROWS="$RESULTS_ROOT/.rows.tsv"
   : > "$ROWS"
 

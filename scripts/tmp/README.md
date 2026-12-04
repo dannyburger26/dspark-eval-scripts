@@ -1,6 +1,16 @@
-# scripts/tmp —— 诊断工具
+# scripts/tmp —— 诊断工具 & 口径复现脚本
 
 一次性排查/验证用，**不参与正式评测**。正式实验走 `scripts/exp/` + `scripts/lib/`。
+
+## 命名规则（新增脚本必须遵守）
+
+**`<功能>-<日期>.sh`**，日期用 `YYYYMMDD`。功能用小写连字符描述「测什么」，例如：
+
+- `offline-magetree-gsm8k-repro-20261204.sh` —— 离线复现某次历史结果
+- `verify-al-repeat-20261203.sh` —— 可复现性验证
+
+目的：脚本多了以后，**看文件名就知道「干什么 + 什么时候定的口径」**，避免「测过一次就找不到」。
+新增脚本同时在本文件下面的表里登记一行（用途 + 期望值 + 口径来源），口径来源写清是哪个记录/笔记。
 
 ## 现有脚本
 
@@ -9,6 +19,7 @@
 | `dump_token_seq.py` | dump 每条 prompt 的 input/output token 与文本，定位分叉点 | `MODE=offline\|online\|compare\|compare2` |
 | `compare_chat_template.py` | 比对离线/在线 chat template 的 token ids 是否一致 | 直接跑 |
 | `verify_al_repeat.sh` | 同一服务/实例内连跑 N 遍，看 AL 是否可复现 | `REPEAT=N` |
+| `offline-magetree-gsm8k-repro-20261204.sh` | 复现 MageTree(best_first, C=256) gsm8k 500 题 **AL=8.102**；beam 对照 8.170。口径来源 `notes/树投机后续优化计划.md`、`data-summary/magetree-experiment.md` | `bash ... bg`；`DRY_RUN=1` 只看口径；`METHOD=beam` / `CANDIDATE_SIZE=64` / `ENABLE_PREFIX_CACHING=0` 做对照 |
 
 典型用法（定位「同实例第二遍为什么漂」）：
 

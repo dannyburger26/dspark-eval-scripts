@@ -14,24 +14,48 @@ scripts/
 ├── start_treedspark.sh      # vllm serve 启动器（TP / 投机 / cudagraph / 确定性 env）
 ├── offline_tree_bench.py    # 离线评测本体（单进程 vllm.LLM，输出 AL + per-position + 吞吐）
 ├── lib/                     # 框架核心（实验脚本只写任务清单）
-│   ├── common.sh            #   后台运行 core_bg、TSV→CSV 汇总
+│   ├── common.sh            #   env 自动加载、run 目录初始化、后台运行 core_bg、TSV→CSV 汇总
+│   ├── paths.sh             #   统一输出目录（编号目录 + meta.env + env.txt + log/ + results/）
 │   ├── online_core.sh       #   online_start/stop/warmup/eval/summarize/run_tasks
 │   └── offline_core.sh      #   offline_run/summarize/run_tasks
-├── exp/                     # 正式实验（薄壳：source lib + 任务清单）
+├── exp/                     # 正式任务（薄壳：source lib + 任务清单）
 │   ├── online_35w_swa.sh
 │   ├── offline_35w_swa.sh
 │   ├── online_285b.sh
 │   ├── online_285b_opensource.sh
 │   └── online_35w_decay12_enzh.sh
-└── tmp/                     # 诊断工具（不参与正式评测，见 tmp/README.md）
+└── tmp/                     # 实验/诊断（一次性验证与历史口径复现，见 tmp/README.md）
     ├── dump_token_seq.py    #   dump input/output token 与文本，定位分叉点
     ├── compare_chat_template.py
-    └── verify_al_repeat.sh  #   同一服务内连跑 N 遍，看 AL 是否可复现
+    ├── verify_al_repeat.sh  #   同一服务内连跑 N 遍，看 AL 是否可复现
+    └── offline-magetree-gsm8k-repro-20261204.sh   # 复现 MageTree gsm8k AL=8.102
 ```
 
 设计约定：`lib/` 承载全部逻辑，`exp/` 只声明「草稿 × 数据集 × think」的清单；
-`tmp/` 是排查工具，可随时删。`start_treedspark.sh` 与 `offline_tree_bench.py` 是 `lib/` 的两个
-运行时依赖（在线起服务、离线跑 bench），因此一并收录。
+`tmp/` 是实验/排查脚本，命名规则 `<功能>-<日期>.sh`。`start_treedspark.sh` 与
+`offline_tree_bench.py` 是 `lib/` 的两个运行时依赖（在线起服务、离线跑 bench），因此一并收录。
+
+### 输出目录（所有日志/结果只有一个根）
+
+每次运行脚本 = 一个 **run 目录**，编号从 `0001` 自增、永不复用：
+
+```
+$RUN_ROOT/                     # 默认 ${WORK_ROOT}/runs
+├── exp/                       # 任务（scripts/exp/*）
+│   └── 0001_online_35w_swa/
+│       ├── meta.env           # 脚本 / 命令 / git commit / 主机 / 时间
+│       ├── env.txt            # 完整环境变量快照（口径留档）
+│       ├── log/
+│       │   ├── online_35w_swa-<ts>.log   # 后台总日志
+│       │   └── vllm/                     # vllm serve 日志
+│       └── results/           # 各子任务目录 + online_summary.csv / offline_summary.csv
+└── tmp/                       # 实验（scripts/tmp/*）
+    └── 0001_offline-magetree-gsm8k-repro-20261204/
+        └── ...（同上）
+```
+
+常用：`RUN_ID=0007 bash scripts/exp/xxx.sh bg` 复用指定编号目录（追加新日志）；
+`RUN_ROOT=/path` 换根目录。找日志：`ls -t $RUN_ROOT/{exp,tmp}/*/log/*.log | head`。
 
 ---
 

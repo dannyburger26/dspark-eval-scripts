@@ -9,7 +9,7 @@ core_bg online_285b "$@"
 
 # ---- 服务器 2 的路径与限制 ----
 DATASET_DIR="${DATASET_DIR:-/path/to/datasets-285b}"
-RESULTS_ROOT="${RESULTS_ROOT:-${WORK_ROOT}/online_285b_results}"
+# 结果目录由 lib/paths.sh 的 run 目录统一接管（$RUN_RESULTS_DIR）；要固定旧位置再传 RESULTS_ROOT=...
 EVAL_PY="${EVAL_PY:-/path/to/speculators/scripts/evaluate/evaluate.py}"
 VENV_PY="${VENV_PY:-/usr/local/python3.12.13/bin/python}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-196608}"   # 192k；285B BF16 16卡下 256k KV cache 放不下

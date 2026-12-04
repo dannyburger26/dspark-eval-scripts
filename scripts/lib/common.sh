@@ -50,16 +50,31 @@ if [[ -n "$_dsh_env" ]]; then
 fi
 unset _dsh_repo_root _dsh_env _dsh_cands _dsh_line _dsh_key _dsh_val _dsh_n
 
+# ---------------- 统一输出目录：每个脚本 = 一次 run（编号目录） ----------------
+# kind 由调用脚本所在目录决定：scripts/exp → exp（任务），scripts/tmp → tmp（实验）。
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/paths.sh"
+_dsh_caller="${SELF:-}"
+if [[ -z "$_dsh_caller" ]]; then
+  for _dsh_src in "${BASH_SOURCE[@]:1}"; do
+    if [[ "$_dsh_src" != */lib/* ]]; then _dsh_caller="$_dsh_src"; break; fi
+  done
+fi
+_dsh_kind="$(basename "$(dirname "$_dsh_caller")")"
+if [[ "$_dsh_kind" != "exp" && "$_dsh_kind" != "tmp" ]]; then _dsh_kind="misc"; fi
+run_init "$_dsh_kind" "$(basename "${_dsh_caller%.sh}")"
+unset _dsh_caller _dsh_kind _dsh_src
+
 # core_bg <日志前缀> <"$@">
 # 传了 bg 就 nohup 后台重跑自身并退出；否则直接返回（前台运行）。
 core_bg() {
   local log_prefix="$1"; shift
   [[ "${1:-}" == "bg" ]] || return 0
-  local log_root="${WORK_ROOT:-/path/to/work}/logs/treedspark"
+  local log_root="${RUN_LOG_DIR:-${WORK_ROOT:-/path/to/work}/logs/treedspark}"
   mkdir -p "$log_root"
   local bg_log="$log_root/${log_prefix}-$(date +%Y%m%d_%H%M%S).log"
   nohup bash "$SELF" > "$bg_log" 2>&1 &
   echo "后台运行: PID=$!"
+  echo "run 目录: ${RUN_DIR:-n/a}"
   echo "日志    : $bg_log"
   echo "进度    : tail -f $bg_log"
   exit 0

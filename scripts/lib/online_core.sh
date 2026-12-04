@@ -52,7 +52,7 @@ VENV_PY="${VENV_PY:-}"
 # 兜底默认值：exp 脚本和 env 都没给时用这些。
 online_resolve_defaults() {
   DATASET_DIR="${DATASET_DIR:-${WORK_ROOT}/datasets}"
-  RESULTS_ROOT="${RESULTS_ROOT:-${WORK_ROOT}/online_results}"
+  RESULTS_ROOT="${RESULTS_ROOT:-${RUN_RESULTS_DIR:-${WORK_ROOT}/online_results}}"
   MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
   MAX_NUM_SEQS="${MAX_NUM_SEQS:-1}"
   MAX_CONCURRENCY="${MAX_CONCURRENCY:-1}"
@@ -171,6 +171,7 @@ online_summarize() {
 online_run_tasks() {
   online_resolve_defaults
   mkdir -p "$RESULTS_ROOT"
+  run_write_meta
   ROWS="$RESULTS_ROOT/.rows.tsv"
   : > "$ROWS"
 
