@@ -80,7 +80,7 @@ echo "  期望 AL               = 8.102（best_first C=256） / 8.170（beam）"
 # 注意：import vllm_ascend 会往 stdout 打一堆 INFO 日志，必须用标记行把路径摘出来，
 # 否则 $V 会变成「日志+路径」多行文本，拼出来的路径是坏的（之前就因此误报过）。
 V=$(python3 -c "import vllm_ascend, os; print('DSH_VLLM_ASCEND_DIR=' + os.path.dirname(vllm_ascend.__file__))" 2>/dev/null \
-    | sed -n 's/^DSH_VLLM_ASCEND_DIR=//p' | tail -1)
+    | sed -n 's/^DSH_VLLM_ASCEND_DIR=//p' | tail -1 || true)
 echo "== vllm_ascend =="
 echo "  ${V:-未找到}"
 if [[ -z "$V" ]]; then

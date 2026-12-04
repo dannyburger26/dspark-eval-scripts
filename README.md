@@ -23,7 +23,8 @@ scripts/
 │   ├── offline_35w_swa.sh
 │   ├── online_285b.sh
 │   ├── online_285b_opensource.sh
-│   └── online_35w_decay12_enzh.sh
+│   ├── online_35w_decay12_enzh.sh
+│   └── offline-linear-vs-tree-20261204.sh   # 统一口径基线：线性 vs 树(best_first) × 9 开源数据集
 └── tmp/                     # 实验/诊断（一次性验证与历史口径复现，见 tmp/README.md）
     ├── dump_token_seq.py    #   dump input/output token 与文本，定位分叉点
     ├── compare_chat_template.py
