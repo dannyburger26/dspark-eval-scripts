@@ -4,6 +4,30 @@
 # 实验脚本必须在 source 核心之前定义 SELF（自身绝对路径）：
 #   SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 
+# ---------------- 自动加载服务器 env（免手动 set -a） ----------------
+# 优先级：$DSH_ENV > env/ 下唯一的 server*.env；两个都在则报错，要求显式指定。
+# 这样直接 bash scripts/exp/xxx.sh bg 就能跑对，不会回落到 /path/to/work 占位路径。
+_dsh_repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+_dsh_env="${DSH_ENV:-}"
+if [[ -z "$_dsh_env" ]]; then
+  _dsh_cands=("$_dsh_repo_root"/env/server*.env)
+  if [[ -e "${_dsh_cands[0]}" ]]; then
+    if [[ ${#_dsh_cands[@]} -eq 1 ]]; then
+      _dsh_env="${_dsh_cands[0]}"
+    else
+      echo "[ERR] env/ 下有多个 server*.env，请显式指定：" >&2
+      echo "      DSH_ENV=env/server1.env bash scripts/exp/xxx.sh bg" >&2
+      exit 1
+    fi
+  fi
+fi
+if [[ -n "$_dsh_env" ]]; then
+  [[ -f "$_dsh_env" ]] || { echo "[ERR] env 文件不存在: $_dsh_env" >&2; exit 1; }
+  set -a; . "$_dsh_env"; set +a
+  echo "[env] 已加载 $_dsh_env"
+fi
+unset _dsh_repo_root _dsh_env _dsh_cands
+
 # core_bg <日志前缀> <"$@">
 # 传了 bg 就 nohup 后台重跑自身并退出；否则直接返回（前台运行）。
 core_bg() {
