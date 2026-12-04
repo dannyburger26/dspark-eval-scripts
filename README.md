@@ -1,0 +1,138 @@
+# dspark-eval-scripts
+
+DSpark 投机解码（speculative decoding）评测脚本集：在线（`vllm serve` + HTTP）与离线（单进程 `vllm.LLM`）两条路径，
+用于测量 **接受长度（AL, acceptance length）**、**逐位置接受率** 与 **吞吐**。
+
+> 所有模型/数据路径均已脱敏为 `/path/to/...` 占位符，通过环境变量覆盖即可使用（见下文）。
+
+---
+
+## 目录结构
+
+```
+scripts/
+├── start_treedspark.sh      # vllm serve 启动器（TP / 投机 / cudagraph / 确定性 env）
+├── offline_tree_bench.py    # 离线评测本体（单进程 vllm.LLM，输出 AL + per-position + 吞吐）
+├── lib/                     # 框架核心（实验脚本只写任务清单）
+│   ├── common.sh            #   后台运行 core_bg、TSV→CSV 汇总
+│   ├── online_core.sh       #   online_start/stop/warmup/eval/summarize/run_tasks
+│   └── offline_core.sh      #   offline_run/summarize/run_tasks
+├── exp/                     # 正式实验（薄壳：source lib + 任务清单）
+│   ├── online_35w_swa.sh
+│   ├── offline_35w_swa.sh
+│   ├── online_285b.sh
+│   ├── online_285b_opensource.sh
+│   └── online_35w_decay12_enzh.sh
+└── tmp/                     # 诊断工具（不参与正式评测，见 tmp/README.md）
+    ├── dump_token_seq.py    #   dump input/output token 与文本，定位分叉点
+    ├── compare_chat_template.py
+    └── verify_al_repeat.sh  #   同一服务内连跑 N 遍，看 AL 是否可复现
+```
+
+设计约定：`lib/` 承载全部逻辑，`exp/` 只声明「草稿 × 数据集 × think」的清单；
+`tmp/` 是排查工具，可随时删。`start_treedspark.sh` 与 `offline_tree_bench.py` 是 `lib/` 的两个
+运行时依赖（在线起服务、离线跑 bench），因此一并收录。
+
+---
+
+## 快速开始
+
+### 1. 准备路径
+
+所有路径都用环境变量覆盖，默认值是占位符：
+
+```bash
+export MODEL_PATH=/path/to/target-model-29b
+export DATASET_DIR=/path/to/datasets          # 目录下需有 <dataset>.jsonl
+export WORK_ROOT=/path/to/work               # 日志与结果根目录
+export EVAL_PY=/path/to/speculators/scripts/evaluate/evaluate.py   # 在线评测入口
+export VENV_PY=/path/to/venv/bin/python
+```
+
+草稿路径按实验脚本里的变量名覆盖，例如：
+
+```bash
+export D35W=/path/to/drafts/35w
+export DSWA=/path/to/drafts/swa
+```
+
+### 2. 跑实验
+
+```bash
+# 在线：起服务 → 预热 → 逐任务评测 → 停服务 → 汇总 CSV
+bash scripts/exp/online_35w_swa.sh bg
+tail -f $WORK_ROOT/logs/treedspark/online_35w_swa-*.log
+
+# 离线：单进程，bit 级确定（注意需先停掉在线服务，两者都要占满 NPU）
+bash scripts/exp/offline_35w_swa.sh bg
+```
+
+汇总结果：`$RESULTS_ROOT/online_summary.csv`、`$RESULTS_ROOT/offline_summary.csv`。
+
+---
+
+## 关键环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `NUM_SPEC` | 7 | 投机深度，需与草稿 config 的 `block_size` 一致 |
+| `SPEC_MODE` | linear | `linear`=纯链式 dspark；`tree`=beam 树 |
+| `MAX_TOKENS` | 2048 | 生成上限 |
+| `MAX_MODEL_LEN` | 262144 | 上下文上限 |
+| `TP` | 16 | 张量并行度 |
+| `MAX_NUM_SEQS` | 1 | 服务端并发 |
+| `MAX_CONCURRENCY` | 1 | 客户端并发 |
+| `REPEAT` | 1 | 每任务重复遍数 |
+| `PER_TASK_RESTART` | 0 | 1=每任务独立重启服务 |
+| `WARMUP_MODE` | curl | `curl`=固定 prompt；`eval`=evaluate.py 同数据集 |
+| `ENABLE_PREFIX_CACHING` | 1 | **见下方「已知坑」** |
+| `FORCE` | 0 | 1=忽略已完成结果强制重跑 |
+| `TREE_SPEC` | 0 | 1=传 `tree_spec_config`（部分 vLLM 版本不支持） |
+
+确定性相关（`start_treedspark.sh` 内已导出）：
+`HCCL_DETERMINISTIC=true`、`LCCL_DETERMINISTIC=1`、`ATB_MATMUL_SHUFFLE_K_ENABLE=0`、`CLOSE_MATMUL_K_SHIFT=1`。
+
+---
+
+## 已知坑（重要）
+
+### 1. prefix caching 会让 AL 漂移 → 要确定值就关掉
+
+开着 `enable_prefix_caching` 时，**同一服务/实例内跑第二遍，AL 会漂 ~1%**，
+部分请求甚至输出长度都变（实测 6/10 条分叉）。原因是命中的 KV block 是在另一个 batch 上下文里
+算出来的，复用时与「重新 prefill」有末位差异，near-tie 位置 argmax 翻转。
+
+关掉后 **10/10 逐 bit 一致**（离线与在线都验证过）：
+
+```bash
+ENABLE_PREFIX_CACHING=0 bash scripts/exp/online_35w_swa.sh bg
+ENABLE_PREFIX_CACHING=0 bash scripts/exp/offline_35w_swa.sh bg
+```
+
+代价：**吞吐会下降**（共享长前缀不再复用，en/zh 这类多轮对话的 system prompt 很占 prefill）。
+所以「要 AL 的确定值」和「要生产吞吐」建议分开测。
+
+### 2. 跨模式 token id 不可比
+
+离线 `output_ids` 来自 vLLM 的 `outputs[0].token_ids`（`<think>` 等是单个特殊 token）；
+在线服务端只回文本，`output_ids` 是把文本**重新 tokenize**得到的，BPE 切分必然不同。
+`tmp/dump_token_seq.py` 因此给每条记录打了 `output_ids_source`，只在来源相同时才比 token id，
+否则标「不可比」并**始终比对文本**。
+
+### 3. 少跑几次会误判「稳定」
+
+并发/长 prompt 场景下，3 次重复常常碰巧挤在一起、看起来 CV < 1%，**10 次才稳定暴露**。
+做结论前建议 `REPEAT=10` 并报 mean ± std。
+
+### 4. 低并发抖动更大
+
+实测吞吐 CV：conc=1 约 9.9%、conc=2 约 19.7%，conc≥8 收敛到 <0.7%。
+串行（`MAX_NUM_SEQS=1`）不是消除抖动的手段。
+
+---
+
+## 依赖
+
+- vLLM（V1 engine，含 dspark 投机支持）+ Ascend NPU 环境
+- 在线评测：`guidellm==0.6.0`、以及 `EVAL_PY` 指向的 speculators `evaluate.py`
+- 离线评测：`offline_tree_bench.py` 额外用到 `math_verify`（可选，用于判分）

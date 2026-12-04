@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""离线 tree 投机评测：直接 LLM() 加载 + generate + math-verify 判分 + 读内置 metrics。
+
+参考 start_treedspark.sh 的 tree 配置 + vllm-tools/offline_test.py 的离线评测框架。
+
+和 bench.sh 的区别：
+  - 离线（不起 API server、不用 curl、不用 evalscope）
+  - math-verify 数学判分（能拿 gsm8k 正确率，之前 general_qa 拿不到）
+  - AL / per-position 从 vllm 内置 metrics 读（不用 grep 日志）
+
+用法:
+    python3 offline_tree_bench.py                       # 默认 gsm8k 300 题 budget16 topk4
+    BUDGET=16 TOPK=4 NUM_PROMPTS=300 python3 offline_tree_bench.py
+"""
+import os
+
+# ---- env（必须在 import vllm 之前，对应 start_treedspark.sh）----
+# 清除被之前 TP 任务污染的 dist-env（LOCAL_RANK/RANK/... 可能是 "0,1,...,15" 多值串，
+# 会让 vllm int() 解析崩溃；start_treedspark.sh 用 `env -u` 清，这里用 pop 等价处理）
+for _k in ("LOCAL_RANK", "RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT"):
+    os.environ.pop(_k, None)
+
+TENSOR_PARALLEL_SIZE = int(os.environ.get("TENSOR_PARALLEL_SIZE", "4"))
+os.environ["ASCEND_RT_VISIBLE_DEVICES"] = os.environ.get(
+    "ASCEND_RT_VISIBLE_DEVICES", ",".join(str(i) for i in range(TENSOR_PARALLEL_SIZE))
+)
+os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+os.environ["VLLM_USE_V1"] = "1"
+os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
+os.environ["HCCL_INTRA_PCIE_ENABLE"] = "1"
+os.environ["HCCL_INTRA_ROCE_ENABLE"] = "0"
+os.environ["HCCL_OP_EXPANSION_MODE"] = "AIV"
+os.environ["HCCL_BUFFSIZE"] = "1024"
+os.environ["VLLM_ASCEND_ENABLE_MLA_HOIST_PROJ"] = "1"
+os.environ["VLLM_ASCEND_TREE_KV_COMPACT_GRAPH"] = "1"
+os.environ["VLLM_ASCEND_TREE_DEBUG"] = "0"
+# 树 verify mask 模式：0=defaultMask(矩形 [B,Q,KV]，现状)；9=CANN treeMask(方阵 [B,Q,Q]，实验)。
+os.environ["VLLM_ASCEND_TREE_MASK_MODE"] = os.environ.get("VLLM_ASCEND_TREE_MASK_MODE", "0")
+os.environ["CPU_AFFINITY_CONF"] = "0"   # 0=不绑定 CPU 亲和（原 "2" 在部分机器上 NUMA 不匹配会拖慢/报错）
+os.environ["OMP_PROC_BIND"] = "false"
+os.environ["OMP_NUM_THREADS"] = "2"
+os.environ["TASK_QUEUE_ENABLE"] = "0"
+os.environ["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
+
+# bench 模式锁确定性（AL 可复现）：HCCL all-reduce + LCCL + matmul K shuffle/shift。
+# profile 模式不锁：要测真实的算子时延（锁确定性会有几个 % 的通信/计算性能损失）。
+if os.environ.get("MODE", "bench") == "bench":
+    os.environ["HCCL_DETERMINISTIC"] = "true"
+    os.environ["LCCL_DETERMINISTIC"] = "1"
+    os.environ["ATB_MATMUL_SHUFFLE_K_ENABLE"] = "0"
+    os.environ["CLOSE_MATMUL_K_SHIFT"] = "1"
+
+import json
+import hashlib
+import math
+import re
+import sys
+import time
+
+# math-verify 离线安装（site-packages 只读，wheel 手动解压到 /path/to/work/math_verify_pkg）
+sys.path.insert(0, "/path/to/work/math_verify_pkg")
+
+from vllm import LLM, SamplingParams
+from vllm.sampling_params import RequestOutputKind
+from vllm.tokenizers import get_tokenizer
+from vllm.v1.metrics.reader import Counter, Vector
+
+# =====================================================================
+# 配置（对应 start_treedspark.sh）
+# =====================================================================
+MODEL_PATH = os.environ.get(
+    "MODEL_PATH",
+    "/path/to/target-model-29b",
+)
+SPEC_MODE = os.environ.get("SPEC_MODE", "tree")  # tree = beam 树, linear = 纯链式 dspark（无树）
+# b15 = 树专用草稿（默认）；0916_8_8 = 树/线性通用草稿
+# 注意：树和线性现在统一用 b15（如需线性用 0916，用 DRAFT_PATH 环境变量覆盖）
+DRAFT_0916 = "/path/to/drafts/0916"
+DRAFT_B15 = "/path/to/drafts/b15"
+DRAFT_PATH = os.environ.get("DRAFT_PATH", DRAFT_B15)
+
+NUM_SPEC = int(os.environ.get("NUM_SPEC", "15"))       # draft depth（b15 草稿 = 15）
+BUDGET = int(os.environ.get("BUDGET", "16"))
+TOPK = int(os.environ.get("TOPK", "4"))
+METHOD = os.environ.get("METHOD", "best_first")   # best_first = MegaTree 全局 best-first（默认）；beam = 逐层 beam
+# 默认开 thinking（对齐 11-27 记录口径）；要关则 ENABLE_THINKING=false
+ENABLE_THINKING = os.environ.get("ENABLE_THINKING", "true").lower() in ("1", "true")
+
+DATASET_DIR = os.environ.get("DATASET_DIR", "/path/to/work/vllm-tools/datasets")
+DATASET_NAME = os.environ.get("DATASET_NAME", "gsm8k")
+DATASET_PATH = os.path.join(DATASET_DIR, f"{DATASET_NAME}.jsonl")
+NUM_PROMPTS = int(os.environ.get("NUM_PROMPTS", "300"))
+MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "2048"))   # bench 生成上限；对齐在线时按需调大（如 4096）
+MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "131072"))   # 上下文上限；256k 模型设 262144
+RESULTS_DIR = os.environ.get("RESULTS_DIR", "./offline_results")
+# prefix caching：1=开(默认，与在线一致)；0=关，用于验证「同实例第二遍漂移」是否由缓存命中引起
+ENABLE_PREFIX_CACHING = os.environ.get("ENABLE_PREFIX_CACHING", "1") == "1"
+
+# 两个独立功能（参考 scripts/bench.sh 的 bench / profile 分离）：
+#   MODE=bench    默认：跑 AL + 正确率（不 profile）
+#   MODE=profile  单独：warmup 后 profile 单请求（固定 prompt + max_tokens），拿 kernel_details.csv
+MODE = os.environ.get("MODE", "bench")
+PROFILER_DIR = os.environ.get("PROFILER_DIR", "./offline_profiler")
+PROFILE_PROMPT = os.environ.get(
+    "PROFILE_PROMPT",
+    "Please write a detailed paragraph of about 200 words on the history of "
+    "artificial intelligence.",
+)
+PROFILE_MAX_TOKENS = int(os.environ.get("PROFILE_MAX_TOKENS", "256"))  # ~47 decode 步，阶段 median 够稳
+
+# cudagraph sizes：tree 用大列表，linear 用小列表（对应 start_treedspark.sh）
+if SPEC_MODE == "linear":
+    # draft=num_spec, verify=1+num_spec；后缀 12/13/15/16 覆盖 prefill capture
+    CUDAGRAPH_SIZES = [NUM_SPEC, NUM_SPEC + 1, 12, 13, 15, 16]
+else:
+    CUDAGRAPH_SIZES = [7, 8, 11, 12, 13, 15, 16, 17, 19, 21, 23, 25, 27, 29, 31, 33,
+                       66, 99, 132, 165, 198, 264, 396, 462, 528]
+
+_BOXED_SUFFIX = "\nPlease reason step by step, and put your final answer within \\boxed{}."
+
+
+# =====================================================================
+# 通用 prompt 提取（支持多种数据集字段）
+# =====================================================================
+def _extract_prompt(row: dict) -> str:
+    for key in ("prompt", "question", "problem", "instruction", "input", "text"):
+        if key in row and row[key]:
+            v = row[key]
+            if isinstance(v, list):  # mt-bench turns 等
+                return json.dumps(v, ensure_ascii=False)
+            return str(v)
+    return json.dumps(row, ensure_ascii=False)
+
+
+# =====================================================================
+# math-verify 判分（gsm8k，从 offline_test.py 简化）
+# =====================================================================
+def gsm8k_gold(row: dict) -> str:
+    return str(row["answer"]).rsplit("####", 1)[-1].strip()
+
+
+def _require_math_verify():
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        if version("math-verify") == "0.9.0":
+            import math_verify
+            return math_verify
+    except (ImportError, PackageNotFoundError):
+        pass
+    raise RuntimeError(
+        "gsm8k 判分需要 math-verify 0.9.0：pip install 'math-verify[antlr4_13_2]==0.9.0'"
+    )
+
+
+_DIGIT_GROUP_SPACING = re.compile(r"(?<=\d)\\[,;: ](?=\d{3}\b)")
+_CURRENCY = r"(?:[₹€£¥]|\bRs\.?|\bINR)"
+_CURRENCY_PREFIX = re.compile(rf"(?:\\text\{{\s*{_CURRENCY}\s*\}}|{_CURRENCY})\s?(?=\d)")
+_SCIENTIFIC_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[eE][+-]?[0-9]+")
+
+
+def _parse_math(text: str, *, fragment: bool) -> tuple[list, str]:
+    math_verify = _require_math_verify()
+    text = text.strip()
+    if not text:
+        return [], ""
+    text = _CURRENCY_PREFIX.sub("", _DIGIT_GROUP_SPACING.sub("", text))
+
+    original = text
+    scientific_literal = _SCIENTIFIC_NUMBER.fullmatch(text)
+    if scientific_literal:
+        text = "$" + text.replace("e", "E") + "$"
+    if fragment and not text.startswith(("$", r"\(", r"\[", r"\boxed", r"\fbox")):
+        text = "$" + text + "$"
+
+    result = math_verify.parse(
+        text,
+        extraction_config=[
+            math_verify.LatexExtractionConfig(boxed_match_priority=0),
+            math_verify.ExprExtractionConfig(),
+        ],
+        fallback_mode="first_match",
+        extraction_mode="first_match",
+    )
+    objects = [item for item in result if not isinstance(item, str)]
+    display = next((item for item in result if isinstance(item, str)), "")
+    if objects and "e" in display and _SCIENTIFIC_NUMBER.fullmatch(display):
+        canonical = math_verify.parse(
+            "$" + display.replace("e", "E") + "$",
+            extraction_config=[math_verify.LatexExtractionConfig()],
+            fallback_mode="first_match",
+            extraction_mode="first_match",
+        )
+        objects = [item for item in canonical if not isinstance(item, str)]
+    if scientific_literal:
+        display = original
+
+    if len(objects) == 1 and "%" not in display:
+        from math_verify.grader import get_pct_val
+        if get_pct_val(objects[0]) is not None:
+            display += "%"
+    return objects, display
+
+
+def extract_math_answer(text: str) -> str:
+    return _parse_math(text, fragment=False)[1]
+
+
+def _match_math(pred, gold) -> bool:
+    references, _ = _parse_math(str(gold), fragment=True)
+    if not references:
+        raise ValueError(f"Invalid mathematical reference: {gold!r}")
+    predictions, _ = _parse_math(pred or "", fragment=True)
+    if not predictions:
+        return False
+    return _require_math_verify().verify(
+        references,
+        predictions,
+        strict=True,
+        float_rounding=6,
+        numeric_precision=15,
+        allow_set_relation_comp=False,
+    )
+
+
+# =====================================================================
+# metrics 读取（AL / per-position，从 vllm 内置 metrics）
+# =====================================================================
+def collect_spec_counts(metrics, num_spec: int) -> dict:
+    """读累计 count（num_drafts / num_accepted / per_pos 接受次数），不分母。"""
+    num_drafts = 0
+    num_accepted = 0
+    acceptance = [0] * num_spec
+    for m in metrics:
+        if m.name == "vllm:spec_decode_num_drafts" and isinstance(m, Counter):
+            num_drafts += m.value
+        elif m.name == "vllm:spec_decode_num_accepted_tokens" and isinstance(m, Counter):
+            num_accepted += m.value
+        elif m.name == "vllm:spec_decode_num_accepted_tokens_per_pos" and isinstance(m, Vector):
+            for i, v in enumerate(m.values):
+                if i < len(acceptance):
+                    acceptance[i] += v
+    return {"num_drafts": num_drafts, "num_accepted": num_accepted, "acceptance": acceptance}
+
+
+def subtract_counts(after: dict, before: dict) -> dict:
+    """减掉 warmup 阶段的累计 count。"""
+    return {
+        "num_drafts": after["num_drafts"] - before["num_drafts"],
+        "num_accepted": after["num_accepted"] - before["num_accepted"],
+        "acceptance": [a - b for a, b in zip(after["acceptance"], before["acceptance"])],
+    }
+
+
+def compute_spec(c: dict) -> dict | None:
+    if c["num_drafts"] <= 0:
+        return None
+    return {
+        "num_drafts": c["num_drafts"],
+        "num_accepted": c["num_accepted"],
+        "acceptance_length": 1.0 + c["num_accepted"] / c["num_drafts"],
+        "per_pos": [round(a / c["num_drafts"], 3) for a in c["acceptance"]],
+    }
+
+
+def find_kernel_details(profiler_dir: str) -> str | None:
+    """在 profiler_dir 下递归找最新的 kernel_details.csv（Ascend 算子级 trace）。"""
+    import glob
+    matches = sorted(
+        glob.glob(os.path.join(profiler_dir, "**", "kernel_details.csv"), recursive=True),
+        key=os.path.getmtime,
+        reverse=True,
+    )
+    return matches[0] if matches else None
+
+
+def _run_profile(llm) -> int:
+    """profile 模式（参考 bench.sh 的 profile 子命令）：warmup 后 profile 单请求。
+
+    与 bench（AL/正确率）完全独立，不共用 gsm8k 数据集；只用固定 prompt + 固定
+    max_tokens 生成少量 decode 步，供 parse_stage_timing.py 取各阶段 median。
+
+    关键：离线 LLM() 的 torch profiler 需手动 start_profile/stop_profile 触发，
+    且 kernel_details.csv 要 analysise() 从 *_ascend_pt 原始 trace 生成。
+    """
+    import glob
+    import shutil
+
+    warmup_sampling = SamplingParams(
+        output_kind=RequestOutputKind.FINAL_ONLY,
+        temperature=0.0,
+        top_p=1.0,
+        top_k=0,
+        max_tokens=128,
+    )
+    print("WARMUP (profile, 5x fixed prompt) ...")
+    for _ in range(5):
+        llm.generate([PROFILE_PROMPT], warmup_sampling)
+    print("WARMUP DONE")
+
+    sampling = SamplingParams(
+        output_kind=RequestOutputKind.FINAL_ONLY,
+        temperature=0.0,
+        top_p=1.0,
+        top_k=0,
+        max_tokens=PROFILE_MAX_TOKENS,
+    )
+
+    # 采集前清空旧数据，避免匹配到上一组的 kernel_details.csv
+    if os.path.isdir(PROFILER_DIR):
+        for name in os.listdir(PROFILER_DIR):
+            p = os.path.join(PROFILER_DIR, name)
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=True)
+
+    print(f"PROFILE start -> 单请求 max_tokens={PROFILE_MAX_TOKENS} ...")
+    llm.start_profile()
+    llm.generate([PROFILE_PROMPT], sampling)
+    llm.stop_profile()
+    print("PROFILE stop")
+
+    # 等 flush（profile 数据由引擎异步写盘，轮询 *_ascend_pt 目录 mtime 直到稳定）
+    print("等待 profiling 数据 flush ...")
+    time.sleep(3)
+    rank0 = None
+    for _ in range(20):
+        dirs = sorted(
+            glob.glob(os.path.join(PROFILER_DIR, "*_ascend_pt")),
+            key=os.path.getmtime,
+            reverse=True,
+        )
+        if dirs:
+            rank0 = next(
+                (d for d in dirs if "_rank0_" in os.path.basename(d)), dirs[0]
+            )
+            break
+        time.sleep(2)
+
+    if rank0 is None:
+        print(f"[WARN] 未找到 *_ascend_pt 目录（profiler_dir={PROFILER_DIR}），profiler 未触发")
+        return 1
+    print(f"rank0 目录: {rank0}")
+
+    # analyse 生成 ASCEND_PROFILER_OUTPUT/kernel_details.csv + trace_view.json
+    print("analyse（生成 kernel_details.csv，约 40s）...")
+    try:
+        from torch_npu.profiler.profiler import analyse
+        analyse(rank0)
+    except Exception as e:
+        print(f"[WARN] analyse 失败: {e}")
+        return 1
+
+    csv_path = os.path.join(rank0, "ASCEND_PROFILER_OUTPUT", "kernel_details.csv")
+    if not os.path.exists(csv_path):
+        csv_path = find_kernel_details(PROFILER_DIR)
+
+    print("\n========== Profiling ==========")
+    if csv_path and os.path.exists(csv_path):
+        print(f"kernel_details.csv: {csv_path}")
+        print(
+            f"解析阶段时延: python3 parse_stage_timing.py {csv_path} "
+            f"--num-spec {NUM_SPEC} --budget {BUDGET}"
+        )
+        print("吞吐推导: ms/token = 阶段合计/AL，吞吐 = 1000 / (ms/token)")
+        return 0
+    print(f"[WARN] 未找到 kernel_details.csv（profiler_dir={PROFILER_DIR}）")
+    return 1
+
+
+def _run_bench(llm) -> int:
+    """bench 模式：AL + 正确率（不 profile）。"""
+    # 数据
+    with open(DATASET_PATH, encoding="utf-8") as f:
+        lines = [json.loads(l) for l in f if l.strip()]
+    lines = lines[:NUM_PROMPTS]
+    questions = [_extract_prompt(row) for row in lines]
+
+    # prompt（chat template，不加 boxed 后缀）
+    tokenizer = get_tokenizer(MODEL_PATH, trust_remote_code=True)
+    prompts = []
+    for q in questions:
+        p = tokenizer.apply_chat_template(
+            [{"role": "user", "content": q}],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=ENABLE_THINKING,
+        )
+        prompts.append(p)
+
+    print(f"数据集: {DATASET_PATH} ({len(prompts)} 题)")
+
+    sampling = SamplingParams(
+        output_kind=RequestOutputKind.FINAL_ONLY,
+        temperature=0.0,
+        top_p=1.0,
+        top_k=0,
+        max_tokens=MAX_TOKENS,
+    )
+
+    # warmup：预热 cudagraph / KV cache，排除前几个 step 对 AL/吞吐的污染
+    num_warmup = min(int(os.environ.get("NUM_WARMUP", "16")), len(prompts))
+    baseline = None
+    if num_warmup > 0:
+        print(f"WARMUP  n={num_warmup}")
+        llm.generate(prompts[:num_warmup], sampling)
+        baseline = collect_spec_counts(llm.get_metrics(), NUM_SPEC)
+        print("WARMUP DONE")
+
+    # precheck：warmup 后同一次启动内先跑一小批，校验 per-position 形态（p2/p1），
+    # 正常才继续全量；异常返回退出码 3（外层 bench_all 据此重试）。
+    precheck_enable = os.environ.get("PRECHECK_ENABLE", "1") == "1"
+    precheck_num = int(os.environ.get("PRECHECK_NUM", "10"))
+    precheck_ratio = float(os.environ.get("PRECHECK_RATIO", "0.5"))
+    if precheck_enable and precheck_num > 0 and len(prompts) > num_warmup + precheck_num:
+        print(f"PRECHECK n={precheck_num}")
+        llm.generate(prompts[num_warmup:num_warmup + precheck_num], sampling)
+        pc_counts = collect_spec_counts(llm.get_metrics(), NUM_SPEC)
+        if baseline is not None:
+            pc_counts = subtract_counts(pc_counts, baseline)
+        pc_spec = compute_spec(pc_counts)
+        if pc_spec and len(pc_spec["per_pos"]) >= 2:
+            p1 = pc_spec["per_pos"][0]
+            p2 = pc_spec["per_pos"][1]
+            r = p2 / p1 if p1 > 0 else 0.0
+            if r >= precheck_ratio:
+                print(f"PRECHECK OK p1={p1:.3f} p2={p2:.3f} p2/p1={r:.3f} >= {precheck_ratio}")
+            else:
+                print(f"PRECHECK FAIL p1={p1:.3f} p2={p2:.3f} p2/p1={r:.3f} < {precheck_ratio}")
+                return 3
+        # 更新 baseline 为 warmup+precheck 之后的累计（正式跑要减掉它）
+        baseline = collect_spec_counts(llm.get_metrics(), NUM_SPEC)
+
+    t0 = time.perf_counter()
+    outputs = llm.generate(prompts, sampling)
+    wall = time.perf_counter() - t0
+
+    # 吞吐 + 投机指标（减掉 warmup / precheck 的累计 count）
+    out_tokens = sum(len(o.outputs[0].token_ids) for o in outputs if o.outputs)
+    # 完整 token 流的 md5（对比 tree vs linear 是否生成一致内容）
+    all_tok = "|".join(
+        ",".join(map(str, o.outputs[0].token_ids)) for o in outputs if o.outputs
+    )
+    print(f"token_hash={hashlib.md5(all_tok.encode()).hexdigest()}  总token数={out_tokens}")
+    spec_counts = collect_spec_counts(llm.get_metrics(), NUM_SPEC)
+    if baseline is not None:
+        spec_counts = subtract_counts(spec_counts, baseline)
+    spec = compute_spec(spec_counts)
+
+    print("\n========== 结果 ==========")
+    print(f"输出吞吐: {out_tokens / wall:.1f} tok/s  (wall {wall:.1f}s)")
+    if spec:
+        print(f"AL: {spec['acceptance_length']:.3f}")
+        print(f"per-position: " + " ".join(f"p{i+1}={r:.3f}" for i, r in enumerate(spec['per_pos'][:15])))
+
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    out_json = os.path.join(RESULTS_DIR, f"tree_bench_{stamp}.json")
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump({
+            "config": {"num_spec": NUM_SPEC, "budget": BUDGET, "topk": TOPK},
+            "n": len(outputs),
+            "output_throughput": out_tokens / wall,
+            "spec": spec,
+        }, f, ensure_ascii=False, indent=2)
+    print(f"\n结果已存: {out_json}")
+    return 0
+
+
+def main() -> int:
+    print(f"加载模型: {MODEL_PATH}")
+    print(f"草稿: {DRAFT_PATH}")
+    print(f"spec_mode: {SPEC_MODE} num_spec={NUM_SPEC}" + (f" method={METHOD} budget={BUDGET} topk={TOPK}" if SPEC_MODE == "tree" else " (linear, 无树)"))
+    print(f"MODE: {MODE}")
+    # 设备可见性自检（确认 ASCEND_RT_VISIBLE_DEVICES 是否生效）
+    import torch
+    print(f"[device-check] ASCEND_RT_VISIBLE_DEVICES={os.environ.get('ASCEND_RT_VISIBLE_DEVICES')}  torch.npu.device_count()={torch.npu.device_count()}", flush=True)
+
+    llm = LLM(
+        model=MODEL_PATH,
+        data_parallel_size=1,
+        tensor_parallel_size=TENSOR_PARALLEL_SIZE,
+        max_num_seqs=1,
+        max_model_len=MAX_MODEL_LEN,
+        max_num_batched_tokens=8192,
+        gpu_memory_utilization=0.85,
+        trust_remote_code=True,
+        enable_prefix_caching=ENABLE_PREFIX_CACHING,
+        speculative_config={
+            "num_speculative_tokens": NUM_SPEC,
+            "method": "dspark",
+            "model": DRAFT_PATH,
+        },
+        additional_config={
+            "tree_spec_config": {
+                "enabled": SPEC_MODE == "tree",
+                "method": METHOD,
+                "budget": BUDGET,
+                "topk": TOPK,
+                # tree 热路径 Triton 开关（默认 1=开，0=回退 torch）
+                "enable_triton": os.environ.get("VLLM_ASCEND_TREE_ENABLE_TRITON", "1") == "1",
+            },
+            "enable_cpu_binding": True,
+        },
+        compilation_config={
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "cudagraph_capture_sizes": CUDAGRAPH_SIZES,
+        },
+        enforce_eager=False,   # tree 需要 cudagraph
+        profiler_config=(
+            {
+                "profiler": "torch",
+                "torch_profiler_dir": PROFILER_DIR,
+                "torch_profiler_with_stack": False,
+                "max_iterations": PROFILE_MAX_TOKENS,
+            }
+            if MODE == "profile"
+            else None
+        ),
+        disable_log_stats=False,
+        seed=42,
+    )
+
+    if MODE == "profile":
+        return _run_profile(llm)
+    return _run_bench(llm)
+
+
+if __name__ == "__main__":
+    import multiprocessing as mp
+    mp.freeze_support()
+    raise SystemExit(main())

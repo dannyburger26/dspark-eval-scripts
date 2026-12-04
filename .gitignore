@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# macOS / 编辑器
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# 评测产物与日志
+logs/
+*.log
+*_results/
+*_results_*/
+.rows.tsv
+.warmup/
+offline_results/
+online_results/
+
+# 本地路径覆盖（不要提交真实路径）
+.env
+.env.local
+local_paths.sh

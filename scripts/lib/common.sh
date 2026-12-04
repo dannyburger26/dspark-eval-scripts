@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# 公共小工具：后台运行 + TSV→CSV 汇总。
+#
+# 实验脚本必须在 source 核心之前定义 SELF（自身绝对路径）：
+#   SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+
+# core_bg <日志前缀> <"$@">
+# 传了 bg 就 nohup 后台重跑自身并退出；否则直接返回（前台运行）。
+core_bg() {
+  local log_prefix="$1"; shift
+  [[ "${1:-}" == "bg" ]] || return 0
+  local log_root="${WORK_ROOT:-/path/to/work}/logs/treedspark"
+  mkdir -p "$log_root"
+  local bg_log="$log_root/${log_prefix}-$(date +%Y%m%d_%H%M%S).log"
+  nohup bash "$SELF" > "$bg_log" 2>&1 &
+  echo "后台运行: PID=$!"
+  echo "日志    : $bg_log"
+  echo "进度    : tail -f $bg_log"
+  exit 0
+}
+
+# tsv_to_csv：读 $ROWS（TSV），写 $OUT（CSV）。
+#   $FIXED_COLS  逗号分隔的前置列名（与 TSV 前 N 列一一对应）
+#   $POS_IDX     TSV 里 per-position 那一列的列号（0-based），空格分隔的值展开成 pos0..posN
+tsv_to_csv() {
+  ROWS="${ROWS:?}" OUT="${OUT:?}" FIXED_COLS="${FIXED_COLS:?}" POS_IDX="${POS_IDX:?}" \
+    python3 - <<'PY'
+import csv, os, sys
+
+rows_file, out = os.environ["ROWS"], os.environ["OUT"]
+fixed = [c for c in os.environ["FIXED_COLS"].split(",") if c]
+pos_idx = int(os.environ["POS_IDX"])
+
+records = []
+for line in open(rows_file, encoding="utf-8"):
+    line = line.rstrip("\n")
+    if not line:
+        continue
+    parts = line.split("\t")
+    rec = {name: (parts[i] if i < len(parts) else "") for i, name in enumerate(fixed)}
+    pos = parts[pos_idx] if pos_idx < len(parts) else ""
+    pos_list = pos.split() if pos and pos != "-" else []
+    records.append((rec, pos_list))
+
+if not records:
+    print("[err] 没有累积到任何评测结果", file=sys.stderr)
+    sys.exit(1)
+
+max_pos = max((len(p) for _, p in records), default=0)
+columns = fixed + [f"pos{i}" for i in range(max_pos)]
+
+with open(out, "w", newline="", encoding="utf-8") as f:
+    w = csv.DictWriter(f, fieldnames=columns)
+    w.writeheader()
+    for rec, pos_list in records:
+        row = dict(rec)
+        for i in range(max_pos):
+            row[f"pos{i}"] = pos_list[i] if i < len(pos_list) else ""
+        w.writerow(row)
+
+print(f"[ok] 汇总 {len(records)} 次评测 -> {out}", file=sys.stderr)
+PY
+}

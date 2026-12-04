@@ -1,0 +1,47 @@
+# scripts/tmp —— 诊断工具
+
+一次性排查/验证用，**不参与正式评测**。正式实验走 `scripts/exp/` + `scripts/lib/`。
+
+## 现有脚本
+
+| 脚本 | 用途 | 用法 |
+|---|---|---|
+| `dump_token_seq.py` | dump 每条 prompt 的 input/output token 与文本，定位分叉点 | `MODE=offline\|online\|compare\|compare2` |
+| `compare_chat_template.py` | 比对离线/在线 chat template 的 token ids 是否一致 | 直接跑 |
+| `verify_al_repeat.sh` | 同一服务/实例内连跑 N 遍，看 AL 是否可复现 | `REPEAT=N` |
+
+典型用法（定位「同实例第二遍为什么漂」）：
+
+```bash
+# 离线：fresh LLM，同实例连跑 2 遍
+MODE=offline ENABLE_PREFIX_CACHING=0 OUT_PREFIX=/tmp/toklog REPEAT=2 NUM=10 WARMUP_N=3 \
+  MODEL_PATH=/path/to/target-model-29b DRAFT_PATH=/path/to/drafts/swa \
+  python3 scripts/tmp/dump_token_seq.py
+
+MODE=compare2 FILE_A=/tmp/toklog_offline_r1.json FILE_B=/tmp/toklog_offline_r2.json \
+  python3 scripts/tmp/dump_token_seq.py
+```
+
+## 通用环境变量
+
+`ENABLE_PREFIX_CACHING`（默认 `1`）在 `start_treedspark.sh` / `offline_tree_bench.py` /
+`lib/online_core.sh` / `lib/offline_core.sh` / `dump_token_seq.py` 里都已支持：
+
+- `1`：开启（默认，与历史结果一致）
+- `0`：关闭 → 实测同实例 r1/r2 **10/10 逐 bit 一致**（离线与在线都验证过）
+
+## 已知坑（勿回退）
+
+**跨模式 token id 不可比。** 离线 `output_ids` 来自 vLLM 的 `outputs[0].token_ids`（含 `<think>`
+等单个特殊 token）；在线服务端只回文本，`output_ids` 是把文本**重新 tokenize**得到的，BPE 切分
+必然不同。所以 `dump_token_seq.py` 给每条记录打了 `output_ids_source`：
+
+- `vllm_token_ids`（离线）
+- `reencode_from_text`（在线）
+
+`_report()` 只在两边来源相同时才比 token id；来源不同直接标 `不可比`，并**始终比对文本**。
+之前「离线 vs 在线全部 token@0 不同」那次就是踩了这个坑——**当时文本其实完全一致**。
+
+## 相对路径
+
+本目录脚本引用 `../start_treedspark.sh`（`START_SH` 变量），移动位置时注意同步。

@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+# Xing4-29B + DSpark tree speculative decode serving script
+# Usage: ./start_treedspark.sh [start|stop|status|log]
+set -euo pipefail
+
+# Pin working dir to the script location so logs/.pid/.logpath land next to
+# the script regardless of the caller's cwd.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+# =====================================================================
+# Config section
+# =====================================================================
+# 工作根：日志/结果等派生目录统一放这里，不用脚本所在目录（脚本在 scripts/ 下）
+WORK_ROOT="${WORK_ROOT:-/path/to/work}"
+
+MODEL_PATH="${MODEL_PATH:-/path/to/target-model-29b}"
+DRAFT_PATH="${DRAFT_PATH:-/path/to/drafts/b15}"
+
+SERVED_NAME="xing4_0"
+PORT=8010
+TP="${TP:-4}"             # tensor-parallel, needs TP NPUs
+DP=1
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-1}"   # 默认单请求串行；提速可用 MAX_NUM_SEQS=8/16 覆盖
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"   # 256k；en/zh 最长 prompt 约 14.4 万 token，128k(131072) 不够
+MAX_BATCHED_TOKENS=8192
+GPU_MEM_UTIL=0.85
+
+# -- speculative decode ------------------------------------------------
+SPEC_MODE="${SPEC_MODE:-tree}"  # tree = tree spec, linear = plain dspark chain
+TREE_SPEC="${TREE_SPEC:-1}"     # 1=支持树投机(服务器1)，0=无树(服务器2)；0 时不传 tree_spec_config
+NUM_SPEC="${NUM_SPEC:-7}"   # draft depth = draft 的 block_size（bs）。必须与草稿 config.json 的 block_size 一致（b7 草稿 = 7）
+BUDGET=16               # tree node budget (excluding root)
+TOPK=4                  # per-depth expansion width (scalar fallback)
+# branch_ks: per-depth expansion widths. Empty = use fixed TOPK.
+# WARNING: when set, TOPK must be > 1 (several gates still read topk; topk=1 breaks silently)
+# Recommended: "1,1,2,2,2,2,2" - first two layers single-path, then two children
+BRANCH_KS=""
+
+# ASD (approximate speculative decoding): linear (single-chain) only; tree is rejected.
+# 0=off (strict verifier, default) 1=on (equivalent to VLLM_ASCEND_ENABLE_ASD=1).
+# Requires SPEC_MODE=linear and temperature=0 (bench.sh pins temperature=0).
+ASD_ENABLE="${ASD_ENABLE:-0}"
+if [[ "$ASD_ENABLE" == "1" && "$SPEC_MODE" != "linear" ]]; then
+  echo "ERROR: ASD_ENABLE=1 requires SPEC_MODE=linear (ASD rejects branching token trees)" >&2
+  exit 1
+fi
+
+# -- cudagraph ---------------------------------------------------------
+# tree spec verify=1+16=17; linear verify=1+7=8
+# production-verified sizes: 7=draft depth, 8=1+7(anchor+draft), 17=1+16(verify),
+# then batch-expansion slots. Linear only needs [7, 8].
+if [[ "$SPEC_MODE" == "linear" ]]; then
+  CUDAGRAPH_SIZES="[7, 8, 12, 13, 15, 16]"
+else
+  CUDAGRAPH_SIZES="[7, 8, 11, 12, 13, 15, 16, 17, 19, 21, 23, 25, 27, 29, 31, 33, 66, 99, 132, 165, 198, 264, 396, 462, 528]"
+fi
+CUDAGRAPH_MODE="FULL_DECODE_ONLY"
+
+# -- profiler ----------------------------------------------------------
+# 评测吞吐时建议 ENABLE_PROFILER=false（torch profiler 有开销会污染吞吐，且占磁盘）
+ENABLE_PROFILER="${ENABLE_PROFILER:-true}"
+# prefix caching：1=开（默认，与离线一致）；0=关（--no-enable-prefix-caching）
+# 关掉可验证「同实例第二遍漂移」是否由 prefix cache 命中引起。
+ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
+if [[ "$ENABLE_PREFIX_CACHING" == "1" ]]; then
+  PREFIX_CACHE_ARGS=(--enable-prefix-caching)
+else
+  PREFIX_CACHE_ARGS=(--no-enable-prefix-caching)
+fi
+PROFILER_DIR="${PROFILER_DIR:-${WORK_ROOT}/vllm-prof}"   # 绝对路径，不散到 scripts/ 下
+WITH_STACK=false          # true increases overhead and trace size
+
+# -- runtime env vars (mirror the known-good launch command) -----------
+# HCCL communication
+export HCCL_INTRA_PCIE_ENABLE=1
+export HCCL_INTRA_ROCE_ENABLE=0
+export HCCL_OP_EXPANSION_MODE="AIV"
+export HCCL_BUFFSIZE=1024
+# 全量确定性：HCCL all-reduce + LCCL + matmul K shuffle/shift（缺了会 run-to-run 不一致）
+export HCCL_DETERMINISTIC=true
+export LCCL_DETERMINISTIC=1
+export ATB_MATMUL_SHUFFLE_K_ENABLE=0
+export CLOSE_MATMUL_K_SHIFT=1
+
+# model / inference
+# BOTH tree and linear use v2. Linear = tree with enabled:false (same v2 speculator
+# AscendDSparkSpeculator + FULL_DECODE_ONLY graph). The earlier "linear needs v1/
+# eager" was a wrong guess; the real root cause was the dspark_bonus_anchor bug.
+export VLLM_ASCEND_ENABLE_MLA_HOIST_PROJ=1
+export VLLM_USE_V1=1
+export VLLM_USE_V2_MODEL_RUNNER=1          # both tree and linear
+export VLLM_ASCEND_TREE_KV_COMPACT_GRAPH=1   # tree KV compact graph
+export VLLM_ASCEND_TREE_DEBUG=0              # disable tree debug
+export VLLM_ASCEND_TREE_MASK_MODE="${VLLM_ASCEND_TREE_MASK_MODE:-0}"  # 0=defaultMask(rect) 9=treeMask(square); mode=0 is faster, keep 0
+export VLLM_ASCEND_ENABLE_ASD="$ASD_ENABLE"  # ASD regret-budget acceptance (linear only)
+
+# NPU / CPU resources
+export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3}"
+export CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-0}"   # 与 offline_tree_bench.py 对齐，默认 0 不绑定亲和
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=2
+export TASK_QUEUE_ENABLE=0
+export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
+# jemalloc is an optional perf optimization; only preload if present (some pods lack it)
+if [[ -f /usr/lib/aarch64-linux-gnu/libjemalloc.so.2 ]]; then
+  export LD_PRELOAD="/usr/lib/aarch64-linux-gnu/libjemalloc.so.2${LD_PRELOAD:+:${LD_PRELOAD}}"
+fi
+
+# NOTE: LOCAL_RANK and friends may be polluted by a previous TP=16 job as a
+# multi-value string like "0,1,2,...,15", which crashes vllm startup. We do NOT
+# unset here; instead start() uses `env -u` to clear them only inside the vllm
+# process - no impact on the script shell or other tasks.
+
+RUN_TAG="${RUN_TAG:-treedspark}"
+# 日志用绝对路径，放到工作根下的专门子目录（WORK_ROOT 见配置区开头）。
+LOG_DIR="${LOG_DIR:-${WORK_ROOT}/logs/treedspark}"
+TS="$(date +%m%d-%H%M%S)"
+LOG_FILE="${LOG_DIR}/test-${TS}-${RUN_TAG}.txt"
+PID_FILE=".vllm-${PORT}.pid"
+# LOG_FILE is timestamped and recomputed on every run, so persist the real log
+# path; otherwise log/status would tail a non-existent file.
+LOG_PTR=".vllm-${PORT}.logpath"
+# Refuse to start if another vllm job is already running (avoid stealing NPU and
+# OOM-ing their task). Override with ALLOW_SHARED_NPU=1.
+ALLOW_SHARED_NPU="${ALLOW_SHARED_NPU:-0}"
+
+# =====================================================================
+# PID identity check - prevent killing someone else's process via PID reuse
+# =====================================================================
+# kill -0 only proves "a process exists at this PID", not "it is our vllm".
+# Container PID spaces are small and recycle fast, so after a crash the same
+# PID may belong to a stranger. Verify the cmdline before any kill.
+verify_pid() {
+  local pid="$1" args
+  [[ -n "$pid" ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+  [[ -n "$args" ]] || return 1
+  [[ "$args" == *"vllm serve"* || "$args" == *"vllm.entrypoints"* ]] || return 1
+  [[ "$args" == *"--port ${PORT}"* || "$args" == *"--port=${PORT}"* ]] || return 1
+  return 0
+}
+
+pid_identity() {
+  local pid="$1"
+  if ! kill -0 "$pid" 2>/dev/null; then echo "(process gone)"; return; fi
+  ps -p "$pid" -o args= 2>/dev/null | cut -c1-120 || echo "(unreadable)"
+}
+
+# Read the real log path for this run (fall back to the current timestamp name).
+resolve_log() {
+  if [[ -f "$LOG_PTR" ]]; then cat "$LOG_PTR"; else echo "$LOG_FILE"; fi
+}
+
+# =====================================================================
+# Preflight checks
+# =====================================================================
+preflight() {
+  local err=0
+
+  [[ -d "$MODEL_PATH" ]] || { echo "[ERR] model path not found: $MODEL_PATH"; err=1; }
+  [[ -d "$DRAFT_PATH" ]] || { echo "[ERR] draft path not found: $DRAFT_PATH"; err=1; }
+
+  if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q ":${PORT}\b"; then
+    echo "[ERR] port ${PORT} already in use:"; ss -ltnp 2>/dev/null | grep ":${PORT}\b" || true; err=1
+  fi
+
+  if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+    local existing; existing="$(cat "$PID_FILE")"
+    if verify_pid "$existing"; then
+      echo "[ERR] instance already running (PID $existing); run: $0 stop"; err=1
+    else
+      echo "[WARN] stale PID file; PID $existing was reused by another process, cleaning up"
+      echo "      that PID is now: $(pid_identity "$existing")"
+      rm -f "$PID_FILE" "$LOG_PTR"
+    fi
+  fi
+
+  # guard: refuse to start if another vllm job is running on this host
+  if [[ "$ALLOW_SHARED_NPU" != "1" ]] && pgrep -f "vllm serve|vllm.entrypoints" >/dev/null 2>&1; then
+    echo "[ERR] another vllm process detected; starting would steal NPU memory and may OOM it:"
+    pgrep -af "vllm serve|vllm.entrypoints" 2>/dev/null | cut -c1-140 | head -5
+    echo "      to share NPU explicitly, run: ALLOW_SHARED_NPU=1 $0 start"
+    err=1
+  fi
+
+  local n_npu
+  n_npu="$(echo "$ASCEND_RT_VISIBLE_DEVICES" | tr ',' '\n' | grep -c . || true)"
+  if (( n_npu < TP )); then
+    echo "[ERR] ASCEND_RT_VISIBLE_DEVICES has ${n_npu} device(s) but TP=${TP}"; err=1
+  fi
+
+  (( err == 0 )) || exit 1
+  echo "[OK] preflight passed (NPU: ${ASCEND_RT_VISIBLE_DEVICES}, TP=${TP})"
+}
+
+# =====================================================================
+# Build tree_spec_config JSON
+# =====================================================================
+build_tree_spec_config() {
+  if [[ "$SPEC_MODE" == "linear" ]]; then
+    # linear dspark: tree disabled, use the linear proposer path
+    echo '{"enabled":false}'
+    return
+  fi
+  # tree spec
+  if [[ -n "$BRANCH_KS" ]]; then
+    if (( TOPK <= 1 )); then
+      echo "[ERR] branch_ks requires TOPK > 1 (otherwise use_tree_pos/tree_mask/rejection gates take the wrong branch)" >&2
+      exit 1
+    fi
+    echo "{\"enabled\":true,\"method\":\"best_first\",\"budget\":${BUDGET},\"topk\":${TOPK},\"branch_ks\":[${BRANCH_KS}]}"
+  else
+    echo "{\"enabled\":true,\"method\":\"best_first\",\"budget\":${BUDGET},\"topk\":${TOPK}}"
+  fi
+}
+
+# =====================================================================
+# Start
+# =====================================================================
+start() {
+  preflight
+  mkdir -p "$LOG_DIR"
+
+  local spec_cfg compile_cfg prof_cfg add_cfg
+  spec_cfg=$(printf '{"num_speculative_tokens": %d, "method": "dspark", "model": "%s"}' \
+             "$NUM_SPEC" "$DRAFT_PATH")
+  compile_cfg=$(printf '{"cudagraph_capture_sizes": %s, "cudagraph_mode": "%s"}' \
+                "$CUDAGRAPH_SIZES" "$CUDAGRAPH_MODE")
+  if [[ "$TREE_SPEC" == "1" ]]; then
+    add_cfg=$(printf '{"tree_spec_config": %s, "enable_cpu_binding": true}' \
+              "$(build_tree_spec_config)")
+  else
+    add_cfg='{}'
+  fi
+
+  local -a prof_args=()
+  if [[ "$ENABLE_PROFILER" == "true" ]]; then
+    prof_cfg=$(printf '{"profiler": "torch", "torch_profiler_dir": "%s", "torch_profiler_with_stack": %s}' \
+               "$PROFILER_DIR" "$WITH_STACK")
+    prof_args=(--profiler-config "$prof_cfg")
+    mkdir -p "$PROFILER_DIR"
+  fi
+
+  # JSON self-check: full-width punctuation (e.g. U+FF0C comma) breaks JSON
+  # parsing. python3 json.loads below catches it authoritatively.
+  local j
+  for j in "$spec_cfg" "$compile_cfg" "$add_cfg"; do
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import json,sys; json.loads(sys.argv[1])' "$j" 2>/dev/null \
+        || { echo "[ERR] JSON parse failed (check full-width chars like U+FF0C comma): $j"; exit 1; }
+    fi
+  done
+
+  echo "----------------------------------------"
+  echo "model     : $MODEL_PATH"
+  echo "draft     : $DRAFT_PATH"
+  echo "port/name : $PORT / $SERVED_NAME"
+  echo "parallel  : TP=$TP DP=$DP  max_num_seqs=$MAX_NUM_SEQS"
+  if [[ "$SPEC_MODE" == "linear" ]]; then
+    echo "spec      : num_spec=$NUM_SPEC mode=linear (tree disabled)"
+  else
+    echo "spec      : num_spec=$NUM_SPEC mode=tree budget=$BUDGET topk=$TOPK${BRANCH_KS:+ branch_ks=[$BRANCH_KS]}"
+  fi
+  echo "ASD       : $ASD_ENABLE (linear only; 1=on)"
+  echo "cudagraph : sizes=$CUDAGRAPH_SIZES mode=$CUDAGRAPH_MODE"
+  echo "profiler  : $ENABLE_PROFILER (with_stack=$WITH_STACK)"
+  echo "log       : $LOG_FILE"
+  echo "----------------------------------------"
+
+  # env -u clears polluted dist-env vars only inside the vllm process.
+  nohup env -u LOCAL_RANK -u RANK -u WORLD_SIZE -u MASTER_ADDR -u MASTER_PORT \
+    vllm serve \
+    --model "$MODEL_PATH" \
+    --port "$PORT" \
+    --data-parallel-size "$DP" \
+    --tensor-parallel "$TP" \
+    --served-model-name "$SERVED_NAME" \
+    --max-num-seqs "$MAX_NUM_SEQS" \
+    --max-model-len "$MAX_MODEL_LEN" \
+    --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
+    --trust-remote-code \
+    --gpu-memory-utilization "$GPU_MEM_UTIL" \
+    "${PREFIX_CACHE_ARGS[@]}" \
+    --speculative-config "$spec_cfg" \
+    --compilation-config "$compile_cfg" \
+    "${prof_args[@]}" \
+    --additional-config "$add_cfg" \
+    > "$LOG_FILE" 2>&1 &
+
+  local pid=$!
+  echo "$pid" > "$PID_FILE"
+  echo "$LOG_FILE" > "$LOG_PTR"
+  echo "[START] PID=$pid"
+  echo "    logs   : $0 log"
+  echo "    status : $0 status"
+  echo "    stop   : $0 stop"
+
+  # If interrupted (Ctrl+C) while waiting for ready, clean up the vllm we launched.
+  trap 'echo; echo "[INT] interrupted during ready-wait, stopping PID=$pid"; kill "$pid" 2>/dev/null || true; rm -f "$PID_FILE" "$LOG_PTR"; exit 1' INT TERM
+
+  # wait for ready (up to 4h; 285B 模型加载非常慢，给足时间)
+  echo -n "    waiting for ready "
+  for _ in $(seq 1 2880); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo; echo "[ERR] process exited; last 30 log lines:"; tail -30 "$LOG_FILE"; exit 1
+    fi
+    if ! verify_pid "$pid"; then
+      echo; echo "[ERR] PID $pid changed owner, now: $(pid_identity "$pid")"; exit 1
+    fi
+    if curl -sf --noproxy '*' "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+      trap - INT TERM  # ready; service keeps running in background, stop via $0 stop
+      echo; echo "[OK] service ready: http://127.0.0.1:${PORT}/v1  (model=$SERVED_NAME)"; return 0
+    fi
+    echo -n "."; sleep 5
+  done
+  echo; echo "[ERR] not ready in 4h; check: tail -f $(resolve_log)"; exit 1
+}
+
+stop() {
+  [[ -f "$PID_FILE" ]] || { echo "no PID file; service probably not started"; return 0; }
+  local pid; pid="$(cat "$PID_FILE")"
+
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "process $pid already gone; cleaning state files"; rm -f "$PID_FILE" "$LOG_PTR"; return 0
+  fi
+  if ! verify_pid "$pid"; then
+    echo "[STOP] refused to kill: PID $pid is not our vllm (port $PORT mismatch)"
+    echo "       that PID is actually: $(pid_identity "$pid")"
+    echo "       likely the original process exited and PID was reused; cleaning state only, no signal sent."
+    rm -f "$PID_FILE" "$LOG_PTR"
+    return 1
+  fi
+
+  echo "stopping PID=$pid (verified as our vllm serve --port $PORT)"
+  kill "$pid"
+  for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$pid" 2>/dev/null; then
+    # re-verify before escalating to kill -9
+    verify_pid "$pid" && { echo "force kill -9"; kill -9 "$pid"; } \
+      || echo "[STOP] PID changed owner, skipping kill -9"
+  fi
+  echo "[OK] stopped"
+  echo "    verify NPU memory is released: npu-smi info"
+  rm -f "$PID_FILE" "$LOG_PTR"
+}
+
+status() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid; pid="$(cat "$PID_FILE")"
+    if verify_pid "$pid"; then
+      echo "[OK] running PID=$pid  port=$PORT  log=$(resolve_log)"
+      curl -sf --noproxy '*' "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1 \
+        && echo "   /health: OK" || echo "   /health: not ready yet"
+    elif kill -0 "$pid" 2>/dev/null; then
+      echo "[WARN] PID $pid exists but is not our vllm (PID reused)"
+      echo "      actual process: $(pid_identity "$pid")"
+    else
+      echo "[ERR] not running (stale PID file)"
+    fi
+  else
+    echo "[ERR] not running"
+  fi
+}
+
+case "${1:-start}" in
+  start)  start ;;
+  stop)   stop ;;
+  status) status ;;
+  log)
+    _log="$(resolve_log)"
+    [[ -f "$_log" ]] || { echo "[ERR] log file not found: $_log (never started?)"; exit 1; }
+    tail -f "$_log"
+    ;;
+  *)      echo "usage: $0 [start|stop|status|log]"; exit 1 ;;
+esac

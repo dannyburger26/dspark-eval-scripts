@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# 在线评测通用核心（vllm serve + evaluate.py/guidellm）。
+#
+# 实验脚本用法：
+#   SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+#   source "$(dirname "$SELF")/../lib/online_core.sh"
+#   core_bg online_xxx "$@"
+#
+#   online_run_tasks <<'TASKS'
+#   <草稿标签>|<草稿路径>|<数据集>|<条数>|<think true|false>
+#   TASKS
+#
+# 环境变量（均可覆盖）：
+#   RESULTS_ROOT DATASET_DIR NUM_SPEC MAX_TOKENS MAX_MODEL_LEN TP DEVICES
+#   MAX_NUM_SEQS MAX_CONCURRENCY
+#   WARMUP_MODE(curl|eval) WARMUP_N WARMUP_DATASET
+#   REPEAT PER_TASK_RESTART FORCE
+#   EVAL_PY VENV_PY TARGET PORT SERVED_NAME TREE_SPEC ENABLE_PROFILER ENABLE_PREFIX_CACHING
+
+ONLINE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$ONLINE_LIB_DIR/common.sh"
+START_SH="$ONLINE_LIB_DIR/../start_treedspark.sh"
+
+# ---------------- 默认配置 ----------------
+WORK_ROOT="${WORK_ROOT:-/path/to/work}"
+DATASET_DIR="${DATASET_DIR:-/path/to/work/datasets}"
+RESULTS_ROOT="${RESULTS_ROOT:-/path/to/work/online_results}"
+NUM_SPEC="${NUM_SPEC:-7}"
+MAX_TOKENS="${MAX_TOKENS:-2048}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
+TP="${TP:-16}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-1}"
+MAX_CONCURRENCY="${MAX_CONCURRENCY:-1}"
+WARMUP_MODE="${WARMUP_MODE:-curl}"            # curl=5条固定prompt(128tok)；eval=evaluate.py 同数据集(20条)
+WARMUP_N="${WARMUP_N:-}"                      # 留空则按 mode 取默认：curl=5 / eval=20
+WARMUP_DATASET="${WARMUP_DATASET:-agent_telechat_en}"
+REPEAT="${REPEAT:-1}"                          # 每个任务重复遍数
+PER_TASK_RESTART="${PER_TASK_RESTART:-0}"      # 1=每任务独立重启服务；0=同草稿共用一次服务
+FORCE="${FORCE:-0}"                            # 1=忽略已完成结果强制重跑
+PORT="${PORT:-8010}"
+SERVED_NAME="${SERVED_NAME:-xing4_0}"
+TARGET="${TARGET:-http://127.0.0.1:${PORT}/v1}"
+TREE_SPEC="${TREE_SPEC:-0}"                    # 服务器2 无树投机
+ENABLE_PROFILER="${ENABLE_PROFILER:-false}"
+ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"   # 1=开(默认)；0=关，用于验证「同实例第二遍漂移」根因
+EVAL_PY="${EVAL_PY:-/path/to/speculators/scripts/evaluate/evaluate.py}"
+VENV_PY="${VENV_PY:-/path/to/venv/bin/python}"
+
+ROWS=""
+FIXED_COLS="draft,think,dataset,tp,n,repeat,status,AL,throughput_tok_s"
+POS_IDX=9   # TSV 第 10 列（0-based 9）是 per-position
+
+# DEVICES 未指定时按 TP 推导（在 online_start 时惰性计算，允许实验脚本覆盖 TP）
+devices_for_tp() {
+  local d="0" i
+  for ((i = 1; i < TP; i++)); do d="${d},${i}"; done
+  echo "$d"
+}
+
+# ---------------- 起/停服务 ----------------
+online_start() {
+  local draft="$1"
+  local devs="${DEVICES:-$(devices_for_tp)}"
+  echo "==== $(date '+%F %T') 启动服务 TP=${TP} max_num_seqs=${MAX_NUM_SEQS} prefix_caching=${ENABLE_PREFIX_CACHING} draft=${draft} ===="
+  DRAFT_PATH="$draft" TP="$TP" ASCEND_RT_VISIBLE_DEVICES="$devs" \
+    NUM_SPEC="$NUM_SPEC" SPEC_MODE=linear MAX_MODEL_LEN="$MAX_MODEL_LEN" MAX_NUM_SEQS="$MAX_NUM_SEQS" \
+    TREE_SPEC="$TREE_SPEC" ENABLE_PROFILER="$ENABLE_PROFILER" ENABLE_PREFIX_CACHING="$ENABLE_PREFIX_CACHING" \
+    bash "$START_SH" start
+}
+
+online_stop() {
+  echo "==== $(date '+%F %T') 停止服务 ===="
+  bash "$START_SH" stop || true
+  sleep "${STOP_WAIT:-15}"
+}
+
+# ---------------- 预热 ----------------
+online_warmup() {
+  local n="${WARMUP_N:-}"
+  [[ -z "$n" ]] && { [[ "$WARMUP_MODE" == "eval" ]] && n=20 || n=5; }
+
+  if [[ "$WARMUP_MODE" == "eval" ]]; then
+    echo "  == 预热（evaluate.py、${MAX_CONCURRENCY} 并发、${n} 条、${WARMUP_DATASET}）=="
+    local wk="{\"temperature\":0.0,\"max_tokens\":${MAX_TOKENS},\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+    set +e
+    PATH="$(dirname "$VENV_PY"):$PATH" GUIDELLM__PREFERRED_ROUTE=chat_completions GUIDELLM__MAX_CONCURRENCY="$MAX_CONCURRENCY" \
+      "$VENV_PY" "$EVAL_PY" throughput \
+      --target "$TARGET" --dataset "${DATASET_DIR}/${WARMUP_DATASET}.jsonl" --subsets "$WARMUP_DATASET" \
+      --output-dir "$RESULTS_ROOT/.warmup" --max-concurrency "$MAX_CONCURRENCY" --max-requests "$n" \
+      --gen-kwargs "$wk" --data-column-mapper '{"text_column":"prompt"}' > /dev/null 2>&1
+    set -e
+  else
+    echo "  == 预热 ${n} 条（curl）=="
+    for _ in $(seq 1 "$n"); do
+      curl -s "http://127.0.0.1:${PORT}/v1/chat/completions" \
+        -H "Content-Type: application/json" \
+        -d "{\"model\":\"${SERVED_NAME}\",\"messages\":[{\"role\":\"user\",\"content\":\"Please write a detailed paragraph about the history of artificial intelligence.\"}],\"max_tokens\":128,\"temperature\":0,\"chat_template_kwargs\":{\"enable_thinking\":false}}" \
+        > /dev/null
+      sleep 1
+    done
+  fi
+  echo "  == 预热完成 =="
+}
+
+# ---------------- 单次评测 ----------------
+online_eval() {
+  local draft_tag="$1" ds="$2" limit="$3" think="$4" rpt="$5"
+  local tag="${draft_tag}__think_${think}__${ds}__tp${TP}"
+  [[ "$REPEAT" -gt 1 ]] && tag="${tag}__r${rpt}"
+  local outdir="$RESULTS_ROOT/$tag"
+  local log="$outdir/eval.log"
+  mkdir -p "$outdir"
+
+  local rc=0
+  if [[ "$FORCE" != "1" && -f "$log" ]] && grep -q 'Acceptance length' "$log" 2>/dev/null; then
+    echo "  == $(date '+%F %T') SKIP ${tag}（已完成，复用旧结果）=="
+  else
+    echo "  == $(date '+%F %T') eval ${tag} (limit=${limit} think=${think} r${rpt}) =="
+    local gk="{\"temperature\":0.0,\"max_tokens\":${MAX_TOKENS},\"chat_template_kwargs\":{\"enable_thinking\":${think}}}"
+    set +e
+    PATH="$(dirname "$VENV_PY"):$PATH" GUIDELLM__PREFERRED_ROUTE=chat_completions GUIDELLM__MAX_CONCURRENCY="$MAX_CONCURRENCY" \
+      "$VENV_PY" "$EVAL_PY" throughput \
+      --target "$TARGET" --dataset "${DATASET_DIR}/${ds}.jsonl" --subsets "$ds" \
+      --output-dir "$outdir" --max-concurrency "$MAX_CONCURRENCY" --max-requests "$limit" \
+      --gen-kwargs "$gk" --data-column-mapper '{"text_column":"prompt"}' > "$log" 2>&1
+    rc=$?
+    set -e
+  fi
+
+  local al pos tp_rate st
+  al=$(grep -E 'Acceptance length' "$log" | grep -oE '[0-9]+\.[0-9]+' | tail -1 || true)
+  pos=$(grep -E 'Position [0-9]+' "$log" | awk '{print $NF}' | paste -sd' ' - || true)
+  tp_rate=$(grep -E '^\| *throughput' "$log" | tail -1 | grep -oE '[0-9]+\.[0-9]+' | tail -1 || true)
+  st="OK"; [[ $rc -eq 0 ]] || st="FAIL"
+
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$draft_tag" "$think" "$ds" "$TP" "$limit" "$rpt" "$st" "${al:--}" "${tp_rate:--}" "${pos:--}" >> "$ROWS"
+  echo ">>> ${tag}  status=${st}  AL=${al:--}  pos=[${pos:--}]  throughput_tok_s=${tp_rate:--}"
+}
+
+online_summarize() {
+  echo "==== $(date '+%F %T') 生成汇总 CSV ===="
+  ROWS="$RESULTS_ROOT/.rows.tsv" OUT="$RESULTS_ROOT/online_summary.csv" tsv_to_csv
+  echo "汇总: $RESULTS_ROOT/online_summary.csv"
+}
+
+# ---------------- 主流程 ----------------
+# 从 stdin 读任务清单（草稿标签|草稿路径|数据集|条数|think），逐个跑。
+online_run_tasks() {
+  mkdir -p "$RESULTS_ROOT"
+  ROWS="$RESULTS_ROOT/.rows.tsv"
+  : > "$ROWS"
+
+  local -a lines=()
+  mapfile -t lines
+
+  local line draft_tag draft ds limit think rpt cur_draft=""
+  for line in "${lines[@]}"; do
+    line="${line%%$'\r'}"
+    [[ -z "$line" || "${line:0:1}" == "#" ]] && continue
+    IFS='|' read -r draft_tag draft ds limit think <<< "$line"
+    for rpt in $(seq 1 "$REPEAT"); do
+      if [[ "$PER_TASK_RESTART" == "1" ]]; then
+        online_start "$draft"; online_warmup
+        online_eval "$draft_tag" "$ds" "$limit" "$think" "$rpt"
+        online_stop
+      else
+        if [[ "$draft" != "$cur_draft" ]]; then
+          [[ -n "$cur_draft" ]] && online_stop
+          online_start "$draft"; online_warmup
+          cur_draft="$draft"
+        fi
+        online_eval "$draft_tag" "$ds" "$limit" "$think" "$rpt"
+      fi
+    done
+  done
+
+  [[ "$PER_TASK_RESTART" != "1" && -n "$cur_draft" ]] && online_stop
+  online_summarize
+  echo "==== ALL DONE ===="
+}

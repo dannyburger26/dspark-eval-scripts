@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# 离线评测通用核心（单进程 vllm.LLM，bit 级确定，无服务端）。
+#
+# 实验脚本用法：
+#   SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+#   source "$(dirname "$SELF")/../lib/offline_core.sh"
+#   core_bg offline_xxx "$@"
+#
+#   offline_run_tasks <<'TASKS'
+#   <草稿标签>|<草稿路径>|<数据集>|<条数>|<think true|false>
+#   TASKS
+#
+# 环境变量（均可覆盖）：
+#   RESULTS_ROOT DATASET_DIR NUM_SPEC MAX_TOKENS MAX_MODEL_LEN TP
+#   SPEC_MODE MODE REPEAT FORCE BENCH_PY MODEL_PATH NUM_WARMUP ENABLE_PREFIX_CACHING
+
+OFFLINE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$OFFLINE_LIB_DIR/common.sh"
+
+# ---------------- 默认配置 ----------------
+WORK_ROOT="${WORK_ROOT:-/path/to/work}"
+DATASET_DIR="${DATASET_DIR:-/path/to/work/datasets}"
+RESULTS_ROOT="${RESULTS_ROOT:-/path/to/work/offline_results}"
+NUM_SPEC="${NUM_SPEC:-7}"
+MAX_TOKENS="${MAX_TOKENS:-2048}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
+TP="${TP:-16}"
+SPEC_MODE="${SPEC_MODE:-linear}"           # linear=纯链式 dspark（无树）
+MODE="${MODE:-bench}"
+REPEAT="${REPEAT:-1}"
+FORCE="${FORCE:-0}"
+ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"   # 1=开(默认)；0=关，用于验证「同实例第二遍漂移」根因
+BENCH_PY="${BENCH_PY:-$OFFLINE_LIB_DIR/../offline_tree_bench.py}"
+
+ROWS=""
+FIXED_COLS="draft,think,dataset,tp,n,repeat,status,AL,throughput_tok_s"
+POS_IDX=9   # TSV 第 10 列（0-based 9）是 per-position
+
+# ---------------- 单次评测 ----------------
+offline_run() {
+  local draft_tag="$1" draft="$2" ds="$3" limit="$4" think="$5" rpt="$6"
+  local tag="${draft_tag}__think_${think}__${ds}__tp${TP}"
+  [[ "$REPEAT" -gt 1 ]] && tag="${tag}__r${rpt}"
+  local outdir="$RESULTS_ROOT/$tag"
+  local log="$outdir/bench.log"
+  mkdir -p "$outdir"
+
+  local rc=0
+  if [[ "$FORCE" != "1" && -f "$log" ]] && grep -q '^AL: ' "$log" 2>/dev/null; then
+    echo "  == $(date '+%F %T') SKIP ${tag}（已完成，复用旧结果）=="
+  else
+    echo "  == $(date '+%F %T') bench ${tag} (limit=${limit} think=${think} r${rpt}) =="
+    set +e
+    TENSOR_PARALLEL_SIZE="$TP" MODE="$MODE" SPEC_MODE="$SPEC_MODE" DRAFT_PATH="$draft" NUM_SPEC="$NUM_SPEC" \
+      ENABLE_THINKING="$think" MAX_TOKENS="$MAX_TOKENS" MAX_MODEL_LEN="$MAX_MODEL_LEN" \
+      ENABLE_PREFIX_CACHING="$ENABLE_PREFIX_CACHING" \
+      DATASET_DIR="$DATASET_DIR" DATASET_NAME="$ds" NUM_PROMPTS="$limit" RESULTS_DIR="$outdir" \
+      python3 "$BENCH_PY" > "$log" 2>&1
+    rc=$?
+    set -e
+  fi
+
+  local al pos tp_rate st
+  al=$(grep -E '^AL: ' "$log" | tail -1 | grep -oE '[0-9]+\.[0-9]+' | tail -1 || true)
+  pos=$(grep -E '^per-position: ' "$log" | tail -1 | sed -E 's/^per-position: //; s/p[0-9]+=//g' || true)
+  tp_rate=$(grep -E '^输出吞吐: ' "$log" | tail -1 | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
+  st="OK"; [[ $rc -eq 0 ]] || st="FAIL"
+
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$draft_tag" "$think" "$ds" "$TP" "$limit" "$rpt" "$st" "${al:--}" "${tp_rate:--}" "${pos:--}" >> "$ROWS"
+  echo ">>> ${tag}  status=${st}  AL=${al:--}  pos=[${pos:--}]  throughput_tok_s=${tp_rate:--}"
+}
+
+offline_summarize() {
+  echo "==== $(date '+%F %T') 生成汇总 CSV ===="
+  ROWS="$RESULTS_ROOT/.rows.tsv" OUT="$RESULTS_ROOT/offline_summary.csv" tsv_to_csv
+  echo "汇总: $RESULTS_ROOT/offline_summary.csv"
+}
+
+# ---------------- 主流程 ----------------
+offline_run_tasks() {
+  mkdir -p "$RESULTS_ROOT"
+  ROWS="$RESULTS_ROOT/.rows.tsv"
+  : > "$ROWS"
+
+  local -a lines=()
+  mapfile -t lines
+
+  local line draft_tag draft ds limit think rpt
+  for line in "${lines[@]}"; do
+    line="${line%%$'\r'}"
+    [[ -z "$line" || "${line:0:1}" == "#" ]] && continue
+    IFS='|' read -r draft_tag draft ds limit think <<< "$line"
+    for rpt in $(seq 1 "$REPEAT"); do
+      offline_run "$draft_tag" "$draft" "$ds" "$limit" "$think" "$rpt"
+    done
+  done
+
+  offline_summarize
+  echo "==== ALL DONE ===="
+}
