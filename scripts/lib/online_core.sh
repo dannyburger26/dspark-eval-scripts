@@ -22,29 +22,46 @@ source "$ONLINE_LIB_DIR/common.sh"
 START_SH="$ONLINE_LIB_DIR/../start_treedspark.sh"
 
 # ---------------- 默认配置 ----------------
+# 注意：exp 脚本会用 `VAR="${VAR:-自己的默认}"` 覆盖下面这些，所以 core 这里一律留空，
+# 真正的兜底放在 online_resolve_defaults()（run_tasks 开头调用）——否则 core 的默认会
+# 先占位，exp 脚本的默认值永远不生效。
 WORK_ROOT="${WORK_ROOT:-/path/to/work}"
-DATASET_DIR="${DATASET_DIR:-/path/to/work/datasets}"
-RESULTS_ROOT="${RESULTS_ROOT:-}"          # 留空：exp 脚本设自己的默认；都没设则 run_tasks 兜底
+DATASET_DIR="${DATASET_DIR:-}"
+RESULTS_ROOT="${RESULTS_ROOT:-}"
 NUM_SPEC="${NUM_SPEC:-7}"
 MAX_TOKENS="${MAX_TOKENS:-2048}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-}"
 TP="${TP:-16}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-1}"
-MAX_CONCURRENCY="${MAX_CONCURRENCY:-1}"
-WARMUP_MODE="${WARMUP_MODE:-curl}"            # curl=5条固定prompt(128tok)；eval=evaluate.py 同数据集(20条)
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-}"
+MAX_CONCURRENCY="${MAX_CONCURRENCY:-}"
+WARMUP_MODE="${WARMUP_MODE:-}"                # curl=5条固定prompt(128tok)；eval=evaluate.py 同数据集(20条)
 WARMUP_N="${WARMUP_N:-}"                      # 留空则按 mode 取默认：curl=5 / eval=20
-WARMUP_DATASET="${WARMUP_DATASET:-agent_telechat_en}"
+WARMUP_DATASET="${WARMUP_DATASET:-}"
 REPEAT="${REPEAT:-1}"                          # 每个任务重复遍数
 PER_TASK_RESTART="${PER_TASK_RESTART:-0}"      # 1=每任务独立重启服务；0=同草稿共用一次服务
 FORCE="${FORCE:-0}"                            # 1=忽略已完成结果强制重跑
 PORT="${PORT:-8010}"
 SERVED_NAME="${SERVED_NAME:-xing4_0}"
 TARGET="${TARGET:-http://127.0.0.1:${PORT}/v1}"
-TREE_SPEC="${TREE_SPEC:-0}"                    # 服务器2 无树投机
+TREE_SPEC="${TREE_SPEC:-}"                     # 服务器2 无树投机
 ENABLE_PROFILER="${ENABLE_PROFILER:-false}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-0}"   # 0=关(默认，保证可复现)；1=开
-EVAL_PY="${EVAL_PY:-/path/to/speculators/scripts/evaluate/evaluate.py}"
-VENV_PY="${VENV_PY:-/path/to/venv/bin/python}"
+EVAL_PY="${EVAL_PY:-}"
+VENV_PY="${VENV_PY:-}"
+
+# 兜底默认值：exp 脚本和 env 都没给时用这些。
+online_resolve_defaults() {
+  DATASET_DIR="${DATASET_DIR:-${WORK_ROOT}/datasets}"
+  RESULTS_ROOT="${RESULTS_ROOT:-${WORK_ROOT}/online_results}"
+  MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
+  MAX_NUM_SEQS="${MAX_NUM_SEQS:-1}"
+  MAX_CONCURRENCY="${MAX_CONCURRENCY:-1}"
+  WARMUP_MODE="${WARMUP_MODE:-curl}"
+  WARMUP_DATASET="${WARMUP_DATASET:-agent_telechat_en}"
+  TREE_SPEC="${TREE_SPEC:-0}"
+  EVAL_PY="${EVAL_PY:-/path/to/speculators/scripts/evaluate/evaluate.py}"
+  VENV_PY="${VENV_PY:-/path/to/venv/bin/python}"
+}
 
 ROWS=""
 FIXED_COLS="draft,think,dataset,tp,n,repeat,status,AL,throughput_tok_s"
@@ -147,7 +164,7 @@ online_summarize() {
 # ---------------- 主流程 ----------------
 # 从 stdin 读任务清单（草稿标签|草稿路径|数据集|条数|think），逐个跑。
 online_run_tasks() {
-  RESULTS_ROOT="${RESULTS_ROOT:-${WORK_ROOT}/online_results}"
+  online_resolve_defaults
   mkdir -p "$RESULTS_ROOT"
   ROWS="$RESULTS_ROOT/.rows.tsv"
   : > "$ROWS"
