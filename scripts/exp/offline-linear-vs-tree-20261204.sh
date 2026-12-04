@@ -164,7 +164,10 @@ for entry in "${DRAFT_ARR[@]}"; do
       for attempt in $(seq 1 "$PRECHECK_RETRY"); do
         echo "   attempt ${attempt}/${PRECHECK_RETRY}"
         set +e
-        SPEC_MODE="$spec_mode" DRAFT_PATH="$dpath" python3 "$BENCH_PY" > "$log" 2>&1
+        # DATASET_NAME / NUM_PROMPTS 必须显式传：offline_tree_bench.py 默认 gsm8k / 300，
+        # 不传就会「所有数据集都跑 gsm8k、且只跑 300 题」。
+        SPEC_MODE="$spec_mode" DRAFT_PATH="$dpath" DATASET_NAME="$ds" NUM_PROMPTS="$limit" \
+          python3 "$BENCH_PY" > "$log" 2>&1
         rc=$?
         set -e
         if [[ $rc -eq 0 ]]; then break; fi
@@ -175,11 +178,12 @@ for entry in "${DRAFT_ARR[@]}"; do
       al=$(grep -E '^AL: ' "$log" | tail -1 | grep -oE '[0-9]+\.[0-9]+' | tail -1 || true)
       pos=$(grep -E '^per-position: ' "$log" | tail -1 | sed -E 's/^per-position: //; s/p[0-9]+=//g' || true)
       thr=$(grep -E '^输出吞吐: ' "$log" | tail -1 | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
+      n_act=$(sed -n 's/^数据集: .*(\([0-9]\{1,\}\) 题).*/\1/p' "$log" | head -1 || true)
       st="OK"
       if [[ $rc -ne 0 ]]; then st="FAIL"; fi
-      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$dtag" "$mode" "$ds" "$limit" "$st" "${al:--}" "${thr:--}" "${pos:--}" >> "$ROWS"
-      echo ">>> ${dtag}/${mode}/${ds}  status=${st}  AL=${al:--}  throughput_tok_s=${thr:--}  pos=[${pos:--}]"
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$dtag" "$mode" "$ds" "$limit" "${n_act:--}" "$st" "${al:--}" "${thr:--}" "${pos:--}" >> "$ROWS"
+      echo ">>> ${dtag}/${mode}/${ds}  status=${st}  n=${n_act:--}/${limit}  AL=${al:--}  throughput_tok_s=${thr:--}  pos=[${pos:--}]"
       sleep "$WAIT_RELEASE"
     done
   done
@@ -196,9 +200,9 @@ for line in open(rows_file, encoding="utf-8"):
     if not line:
         continue
     parts = line.split("\t")
-    draft, mode, ds, limit, status, al, thr = parts[:7]
-    pos = parts[7].split() if len(parts) > 7 and parts[7] != "-" else []
-    recs.append({"draft": draft, "mode": mode, "dataset": ds, "limit": limit,
+    draft, mode, ds, limit, n_act, status, al, thr = parts[:8]
+    pos = parts[8].split() if len(parts) > 8 and parts[8] != "-" else []
+    recs.append({"draft": draft, "mode": mode, "dataset": ds, "limit": limit, "n": n_act,
                  "status": status, "AL": al, "thr": thr, "pos": pos})
 
 if not recs:
@@ -224,13 +228,13 @@ def cell(r, key):
     return r[key]
 
 # ---- summary.csv ----
-cols = ["draft", "mode", "dataset", "limit", "status", "AL", "throughput_tok_s"] + [f"pos{i}" for i in range(max_pos)]
+cols = ["draft", "mode", "dataset", "limit", "n_actual", "status", "AL", "throughput_tok_s"] + [f"pos{i}" for i in range(max_pos)]
 with open(os.path.join(out_dir, "summary.csv"), "w", newline="", encoding="utf-8") as f:
     w = csv.DictWriter(f, fieldnames=cols)
     w.writeheader()
     for r in recs:
         row = {"draft": r["draft"], "mode": r["mode"], "dataset": r["dataset"],
-               "limit": r["limit"], "status": r["status"], "AL": r["AL"],
+               "limit": r["limit"], "n_actual": r["n"], "status": r["status"], "AL": r["AL"],
                "throughput_tok_s": r["thr"]}
         for i in range(max_pos):
             row[f"pos{i}"] = r["pos"][i] if i < len(r["pos"]) else ""
@@ -283,6 +287,14 @@ for d in drafts:
     for m in modes:
         cells = [cell(get(d, m, ds), "thr") for ds in datasets]
         L.append(f"| {d} | {label.get(m, m)} | " + " | ".join(cells) + " |")
+L.append("")
+L.append("## 四、题数（请求上限 vs 实际）")
+L.append("")
+L.append("| 数据集 | limit | 实际 |")
+L.append("|---|---:|---:|")
+for ds in datasets:
+    r = next((x for x in recs if x["dataset"] == ds), None)
+    L.append(f"| {ds} | {r['limit'] if r else '-'} | {r['n'] if r else '-'} |")
 L.append("")
 
 open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8").write("\n".join(L))
