@@ -37,8 +37,8 @@ MAX_CONCURRENCY="${MAX_CONCURRENCY:-}"
 WARMUP_MODE="${WARMUP_MODE:-}"                # curl=5条固定prompt(128tok)；eval=evaluate.py 同数据集(20条)
 WARMUP_N="${WARMUP_N:-}"                      # 留空则按 mode 取默认：curl=5 / eval=20
 WARMUP_DATASET="${WARMUP_DATASET:-}"
-REPEAT="${REPEAT:-1}"                          # 每个任务重复遍数
-PER_TASK_RESTART="${PER_TASK_RESTART:-0}"      # 1=每任务独立重启服务；0=同草稿共用一次服务
+REPEAT="${REPEAT:-}"                          # 每个任务重复遍数（留空，exp/tmp 脚本可覆盖）
+PER_TASK_RESTART="${PER_TASK_RESTART:-}"      # 1=每任务独立重启服务；0=同草稿共用一次服务
 FORCE="${FORCE:-0}"                            # 1=忽略已完成结果强制重跑
 PORT="${PORT:-8010}"
 SERVED_NAME="${SERVED_NAME:-xing4_0}"
@@ -59,6 +59,8 @@ online_resolve_defaults() {
   MAX_CONCURRENCY="${MAX_CONCURRENCY:-1}"
   WARMUP_MODE="${WARMUP_MODE:-curl}"
   WARMUP_DATASET="${WARMUP_DATASET:-agent_telechat_en}"
+  REPEAT="${REPEAT:-1}"
+  PER_TASK_RESTART="${PER_TASK_RESTART:-0}"
   TREE_SPEC="${TREE_SPEC:-0}"
   EVAL_PY="${EVAL_PY:-/path/to/speculators/scripts/evaluate/evaluate.py}"
   VENV_PY="${VENV_PY:-/path/to/venv/bin/python}"
