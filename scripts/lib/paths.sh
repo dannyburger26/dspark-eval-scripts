@@ -33,7 +33,9 @@ run_init() {
   fi
 
   local base="${RUN_ROOT}/${kind}"
-  mkdir -p "$base"
+  if [[ "${DRY_RUN:-0}" != "1" ]]; then
+    mkdir -p "$base"
+  fi
 
   local id="${RUN_ID:-}" max=0 d n
   if [[ -z "$id" ]]; then
@@ -51,12 +53,17 @@ run_init() {
   export RUN_DIR="${base}/${id}_${name}"
   export RUN_LOG_DIR="${RUN_DIR}/log"
   export RUN_RESULTS_DIR="${RUN_DIR}/results"
-  mkdir -p "$RUN_LOG_DIR" "$RUN_RESULTS_DIR"
-  # vllm serve 的日志也收进本次 run（start_treedspark.sh 读 LOG_DIR）
-  export LOG_DIR="${LOG_DIR:-${RUN_LOG_DIR}/vllm}"
 
   echo "[run] ${RUN_KIND}/${RUN_ID}_${RUN_NAME}"
   echo "[run] 目录: ${RUN_DIR}"
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    echo "[run] DRY_RUN=1：跳过目录创建与 meta 写入"
+    return 0
+  fi
+
+  mkdir -p "$RUN_LOG_DIR" "$RUN_RESULTS_DIR"
+  # vllm serve 的日志也收进本次 run（start_treedspark.sh 读 LOG_DIR）
+  export LOG_DIR="${LOG_DIR:-${RUN_LOG_DIR}/vllm}"
   run_write_meta
 }
 

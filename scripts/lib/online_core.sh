@@ -174,13 +174,45 @@ online_summarize() {
 # 从 stdin 读任务清单（草稿标签|草稿路径|数据集|条数|think），逐个跑。
 online_run_tasks() {
   online_resolve_defaults
+
+  local -a lines=()
+  mapfile -t lines
+
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    echo "==== DRY RUN：只打印口径与任务清单（不起服务、不写结果、不建目录）===="
+    printf '  %-18s %s\n' \
+      "RESULTS_ROOT" "$RESULTS_ROOT" \
+      "DATASET_DIR" "$DATASET_DIR" \
+      "NUM_SPEC" "$NUM_SPEC" \
+      "MAX_TOKENS" "$MAX_TOKENS" \
+      "MAX_MODEL_LEN" "$MAX_MODEL_LEN" \
+      "TP" "$TP" \
+      "MAX_NUM_SEQS" "$MAX_NUM_SEQS" \
+      "MAX_CONCURRENCY" "$MAX_CONCURRENCY" \
+      "WARMUP" "$WARMUP_MODE/$WARMUP_DATASET/${WARMUP_N:-默认}" \
+      "TREE_SPEC" "$TREE_SPEC" \
+      "PREFIX_CACHING" "$ENABLE_PREFIX_CACHING" \
+      "REPEAT" "$REPEAT" \
+      "PER_TASK_RESTART" "$PER_TASK_RESTART" \
+      "FORCE" "$FORCE" \
+      "EVAL_PY" "$EVAL_PY" \
+      "VENV_PY" "$VENV_PY"
+    local l t d s n th
+    for l in "${lines[@]}"; do
+      l="${l%%$'\r'}"
+      [[ -z "$l" || "${l:0:1}" == "#" ]] && continue
+      IFS='|' read -r t d s n th <<< "$l"
+      printf '  task: tag=%-18s think=%-5s limit=%-5s ds=%s\n        draft=%s\n' "$t" "$th" "$n" "$s" "$d"
+      [[ -f "${DATASET_DIR}/${s}.jsonl" ]] || echo "        [warn] 数据集文件不存在: ${DATASET_DIR}/${s}.jsonl"
+      [[ -d "$d" ]] || echo "        [warn] 草稿目录不存在: $d"
+    done
+    return 0
+  fi
+
   mkdir -p "$RESULTS_ROOT"
   run_write_meta
   ROWS="$RESULTS_ROOT/.rows.tsv"
   : > "$ROWS"
-
-  local -a lines=()
-  mapfile -t lines
 
   local line draft_tag draft ds limit think rpt cur_draft=""
   for line in "${lines[@]}"; do

@@ -69,6 +69,10 @@ unset _dsh_caller _dsh_kind _dsh_src
 core_bg() {
   local log_prefix="$1"; shift
   [[ "${1:-}" == "bg" ]] || return 0
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    echo "[dry-run] 忽略 bg，改为前台打印口径与任务清单"
+    return 0
+  fi
   local log_root="${RUN_LOG_DIR:-${WORK_ROOT:-/path/to/work}/logs/treedspark}"
   mkdir -p "$log_root"
   local bg_log="$log_root/${log_prefix}-$(date +%Y%m%d_%H%M%S).log"
