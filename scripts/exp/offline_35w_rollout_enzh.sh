@@ -11,7 +11,8 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]
 source "$(dirname "$SELF")/../lib/offline_core.sh"
 core_bg offline_35w_rollout_enzh "$@"
 
-RESULTS_ROOT="${RESULTS_ROOT:-${WORK_ROOT}/offline_35w_rollout_enzh_results}"
+# 结果目录由 core 决定：新版走编号 run 目录（$RUN_ROOT/exp/<id>_offline_35w_rollout_enzh/results），
+# 旧版 core 回落 ${WORK_ROOT}/offline_results。要自定义就显式传 RESULTS_ROOT=...
 
 DRAFT_TAG="${DRAFT_TAG:-35w_1205_rollout}"
 D35W_ROLLOUT="${D35W_ROLLOUT:-/path/to/drafts/35w_1205_24_64k_rollout_new}"
