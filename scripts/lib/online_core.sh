@@ -46,6 +46,7 @@ TARGET="${TARGET:-http://127.0.0.1:${PORT}/v1}"
 TREE_SPEC="${TREE_SPEC:-}"                     # 服务器2 无树投机
 ENABLE_PROFILER="${ENABLE_PROFILER:-false}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-0}"   # 0=关(默认，保证可复现)；1=开
+DETERMINISM="${DETERMINISM:-strict4}"                # strict4=默认(4 变量)；legacy=仅 HCCL strict（对齐历史基线）
 EVAL_PY="${EVAL_PY:-}"
 VENV_PY="${VENV_PY:-}"
 
@@ -87,6 +88,7 @@ online_start() {
   DRAFT_PATH="$draft" TP="$TP" ASCEND_RT_VISIBLE_DEVICES="$devs" \
     NUM_SPEC="$NUM_SPEC" SPEC_MODE=linear MAX_MODEL_LEN="$MAX_MODEL_LEN" MAX_NUM_SEQS="$MAX_NUM_SEQS" \
     TREE_SPEC="$TREE_SPEC" ENABLE_PROFILER="$ENABLE_PROFILER" ENABLE_PREFIX_CACHING="$ENABLE_PREFIX_CACHING" \
+    DETERMINISM="$DETERMINISM" \
     bash "$START_SH" start
 }
 

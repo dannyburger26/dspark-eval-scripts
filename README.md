@@ -60,6 +60,29 @@ $RUN_ROOT/                     # 默认 ${WORK_ROOT}/runs
 
 ---
 
+## 确定性口径：`DETERMINISM`
+
+AL 对确定性 env 敏感（矩阵乘 K 维洗牌/位移会改累加顺序 → 贪心解码下 AL 偏移），所以把它做成显式参数：
+
+| 取值 | 设置的变量 | 用途 |
+|---|---|---|
+| `strict4`（**默认**） | `HCCL_DETERMINISTIC=true` + `LCCL_DETERMINISTIC=1` + `ATB_MATMUL_SHUFFLE_K_ENABLE=0` + `CLOSE_MATMUL_K_SHIFT=1` | 2026-12-04 起的统一口径 |
+| `legacy` | 仅 `HCCL_DETERMINISTIC=strict`（其余三个清掉） | **对齐历史基线**（如 gsm8k MageTree AL=8.102；strict4 下是 8.291） |
+
+```bash
+# 默认（strict4）
+bash scripts/exp/offline-linear-vs-tree-20261204.sh bg
+
+# 对齐历史基线（legacy）
+DETERMINISM=legacy bash scripts/exp/offline-linear-vs-tree-20261204.sh bg
+```
+
+离线 bench（`offline_tree_bench.py`）和在线启动器（`start_treedspark.sh`）都读这个变量，
+`lib/*_core.sh` 负责透传；报告 `report.md` 头部会标注本次用的是哪套。
+**两套口径数值不同（gsm8k 500 题差 2.3%），跨口径不可直接比。**
+
+---
+
 ## 快速开始
 
 ### 1. 准备路径

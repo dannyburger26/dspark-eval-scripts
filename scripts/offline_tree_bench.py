@@ -42,13 +42,22 @@ os.environ["OMP_NUM_THREADS"] = "2"
 os.environ["TASK_QUEUE_ENABLE"] = "0"
 os.environ["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
 
-# bench 模式锁确定性（AL 可复现）：HCCL all-reduce + LCCL + matmul K shuffle/shift。
-# profile 模式不锁：要测真实的算子时延（锁确定性会有几个 % 的通信/计算性能损失）。
+# bench 模式锁确定性（AL 可复现）。口径由 DETERMINISM 决定：
+#   strict4（默认）= HCCL + LCCL + 关掉 matmul K shuffle/shift（4 个变量，2026-12-04 起的统一口径）
+#   legacy         = 仅 HCCL_DETERMINISTIC=strict（历史基线口径，如 gsm8k MageTree AL=8.102）
+# 两者数值不同（gsm8k 500 题：8.291 vs 8.102），跨口径不可直接比，报告里必须注明。
+# profile 模式不锁：要测真实算子时延（锁确定性有几个 % 的通信/计算性能损失）。
+DETERMINISM = os.environ.get("DETERMINISM", "strict4").strip().lower()
 if os.environ.get("MODE", "bench") == "bench":
-    os.environ["HCCL_DETERMINISTIC"] = "true"
-    os.environ["LCCL_DETERMINISTIC"] = "1"
-    os.environ["ATB_MATMUL_SHUFFLE_K_ENABLE"] = "0"
-    os.environ["CLOSE_MATMUL_K_SHIFT"] = "1"
+    if DETERMINISM == "legacy":
+        os.environ["HCCL_DETERMINISTIC"] = "strict"
+        for _k in ("LCCL_DETERMINISTIC", "ATB_MATMUL_SHUFFLE_K_ENABLE", "CLOSE_MATMUL_K_SHIFT"):
+            os.environ.pop(_k, None)   # 清掉继承来的值，确保是纯 legacy 口径
+    else:
+        os.environ["HCCL_DETERMINISTIC"] = "true"
+        os.environ["LCCL_DETERMINISTIC"] = "1"
+        os.environ["ATB_MATMUL_SHUFFLE_K_ENABLE"] = "0"
+        os.environ["CLOSE_MATMUL_K_SHIFT"] = "1"
 
 import json
 import hashlib
@@ -471,6 +480,7 @@ def main() -> int:
     print(f"草稿: {DRAFT_PATH}")
     print(f"spec_mode: {SPEC_MODE} num_spec={NUM_SPEC}" + (f" method={METHOD} budget={BUDGET} topk={TOPK}" if SPEC_MODE == "tree" else " (linear, 无树)"))
     print(f"MODE: {MODE}")
+    print(f"determinism: {DETERMINISM}" + ("（仅 HCCL_DETERMINISTIC=strict，历史基线口径）" if DETERMINISM == "legacy" else "（HCCL+LCCL+matmul K shuffle/shift，默认）"))
     # 设备可见性自检（确认 ASCEND_RT_VISIBLE_DEVICES 是否生效）
     import torch
     print(f"[device-check] ASCEND_RT_VISIBLE_DEVICES={os.environ.get('ASCEND_RT_VISIBLE_DEVICES')}  torch.npu.device_count()={torch.npu.device_count()}", flush=True)

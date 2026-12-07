@@ -30,6 +30,7 @@ MODE="${MODE:-bench}"
 REPEAT="${REPEAT:-1}"
 FORCE="${FORCE:-0}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-0}"   # 0=关(默认，保证可复现)；1=开
+DETERMINISM="${DETERMINISM:-strict4}"                # strict4=默认(4 变量)；legacy=仅 HCCL strict（对齐历史基线）
 BENCH_PY="${BENCH_PY:-$OFFLINE_LIB_DIR/../offline_tree_bench.py}"
 
 ROWS=""
@@ -53,7 +54,7 @@ offline_run() {
     set +e
     TENSOR_PARALLEL_SIZE="$TP" MODE="$MODE" SPEC_MODE="$SPEC_MODE" DRAFT_PATH="$draft" NUM_SPEC="$NUM_SPEC" \
       ENABLE_THINKING="$think" MAX_TOKENS="$MAX_TOKENS" MAX_MODEL_LEN="$MAX_MODEL_LEN" \
-      ENABLE_PREFIX_CACHING="$ENABLE_PREFIX_CACHING" \
+      ENABLE_PREFIX_CACHING="$ENABLE_PREFIX_CACHING" DETERMINISM="$DETERMINISM" \
       DATASET_DIR="$DATASET_DIR" DATASET_NAME="$ds" NUM_PROMPTS="$limit" RESULTS_DIR="$outdir" \
       python3 "$BENCH_PY" > "$log" 2>&1
     rc=$?

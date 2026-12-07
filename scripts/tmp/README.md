@@ -19,7 +19,7 @@
 | `dump_token_seq.py` | dump 每条 prompt 的 input/output token 与文本，定位分叉点 | `MODE=offline\|online\|compare\|compare2` |
 | `compare_chat_template.py` | 比对离线/在线 chat template 的 token ids 是否一致 | 直接跑 |
 | `verify_al_repeat.sh` | 同一服务/实例内连跑 N 遍，看 AL 是否可复现 | `REPEAT=N` |
-| `offline-magetree-gsm8k-repro-20261204.sh` | 复现 MageTree(best_first, C=256) gsm8k 500 题 **AL=8.102**；beam 对照 8.170。口径来源 `notes/树投机后续优化计划.md`、`data-summary/magetree-experiment.md` | `bash ... bg`；`DRY_RUN=1` 只看口径；`METHOD=beam` / `CANDIDATE_SIZE=64` / `ENABLE_PREFIX_CACHING=0` 做对照 |
+| `offline-magetree-gsm8k-repro-20261204.sh` | 复现 MageTree(best_first, C=256) gsm8k 500 题 **AL=8.102**；beam 对照 8.170。口径来源 `notes/树投机后续优化计划.md`、`data-summary/magetree-experiment.md` | `bash ... bg`；`DRY_RUN=1` 只看口径；`METHOD=beam` / `CANDIDATE_SIZE=64` / `ENABLE_PREFIX_CACHING=0` 做对照。**默认 `DETERMINISM=legacy`**（历史基线是仅 `HCCL_DETERMINISTIC=strict`；`strict4` 下同配置是 8.291） |
 
 典型用法（定位「同实例第二遍为什么漂」）：
 

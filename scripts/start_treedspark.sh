@@ -77,11 +77,20 @@ export HCCL_INTRA_PCIE_ENABLE=1
 export HCCL_INTRA_ROCE_ENABLE=0
 export HCCL_OP_EXPANSION_MODE="AIV"
 export HCCL_BUFFSIZE=1024
-# 全量确定性：HCCL all-reduce + LCCL + matmul K shuffle/shift（缺了会 run-to-run 不一致）
-export HCCL_DETERMINISTIC=true
-export LCCL_DETERMINISTIC=1
-export ATB_MATMUL_SHUFFLE_K_ENABLE=0
-export CLOSE_MATMUL_K_SHIFT=1
+# 确定性口径（AL 可复现）：DETERMINISM=strict4（默认）| legacy
+#   strict4 = HCCL + LCCL + 关掉 matmul K shuffle/shift（4 个变量，统一口径）
+#   legacy  = 仅 HCCL_DETERMINISTIC=strict（历史基线口径；gsm8k MageTree 8.102 vs strict4 的 8.291）
+# 两者数值不同，跨口径不可直接比。
+DETERMINISM="${DETERMINISM:-strict4}"
+if [[ "$DETERMINISM" == "legacy" ]]; then
+  export HCCL_DETERMINISTIC=strict
+  unset LCCL_DETERMINISTIC ATB_MATMUL_SHUFFLE_K_ENABLE CLOSE_MATMUL_K_SHIFT
+else
+  export HCCL_DETERMINISTIC=true
+  export LCCL_DETERMINISTIC=1
+  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
+  export CLOSE_MATMUL_K_SHIFT=1
+fi
 
 # model / inference
 # BOTH tree and linear use v2. Linear = tree with enabled:false (same v2 speculator
@@ -258,6 +267,7 @@ start() {
   echo "draft     : $DRAFT_PATH"
   echo "port/name : $PORT / $SERVED_NAME"
   echo "parallel  : TP=$TP DP=$DP  max_num_seqs=$MAX_NUM_SEQS"
+  echo "determinism: $DETERMINISM"
   if [[ "$SPEC_MODE" == "linear" ]]; then
     echo "spec      : num_spec=$NUM_SPEC mode=linear (tree disabled)"
   else
