@@ -130,7 +130,7 @@ online_warmup() {
 
 # ---------------- 单次评测 ----------------
 online_eval() {
-  local draft_tag="$1" ds="$2" limit="$3" think="$4" rpt="$5"
+  local draft_tag="$1" ds="$2" limit="$3" think="$4" rpt="$5" ds_dir="${6:-$DATASET_DIR}"
   local tag="${draft_tag}__think_${think}__${ds}__tp${TP}"
   [[ "$REPEAT" -gt 1 ]] && tag="${tag}__r${rpt}"
   local outdir="$RESULTS_ROOT/$tag"
@@ -146,7 +146,7 @@ online_eval() {
     set +e
     PATH="$(dirname "$VENV_PY"):$PATH" GUIDELLM__PREFERRED_ROUTE=chat_completions GUIDELLM__MAX_CONCURRENCY="$MAX_CONCURRENCY" \
       "$VENV_PY" "$EVAL_PY" throughput \
-      --target "$TARGET" --dataset "${DATASET_DIR}/${ds}.jsonl" --subsets "$ds" \
+      --target "$TARGET" --dataset "${ds_dir}/${ds}.jsonl" --subsets "$ds" \
       --output-dir "$outdir" --max-concurrency "$MAX_CONCURRENCY" --max-requests "$limit" \
       --gen-kwargs "$gk" --data-column-mapper '{"text_column":"prompt"}' > "$log" 2>&1
     rc=$?
@@ -171,7 +171,8 @@ online_summarize() {
 }
 
 # ---------------- 主流程 ----------------
-# 从 stdin 读任务清单（草稿标签|草稿路径|数据集|条数|think），逐个跑。
+# 从 stdin 读任务清单（草稿标签|草稿路径|数据集|条数|think[|数据集目录]），逐个跑。
+# 第 6 列可选：数据集所在目录，缺省用 $DATASET_DIR（用于一次跑跨目录的多套数据集）。
 online_run_tasks() {
   online_resolve_defaults
 
@@ -197,13 +198,14 @@ online_run_tasks() {
       "FORCE" "$FORCE" \
       "EVAL_PY" "$EVAL_PY" \
       "VENV_PY" "$VENV_PY"
-    local l t d s n th
+    local l t d s n th dd
     for l in "${lines[@]}"; do
       l="${l%%$'\r'}"
       [[ -z "$l" || "${l:0:1}" == "#" ]] && continue
-      IFS='|' read -r t d s n th <<< "$l"
-      printf '  task: tag=%-18s think=%-5s limit=%-5s ds=%s\n        draft=%s\n' "$t" "$th" "$n" "$s" "$d"
-      [[ -f "${DATASET_DIR}/${s}.jsonl" ]] || echo "        [warn] 数据集文件不存在: ${DATASET_DIR}/${s}.jsonl"
+      IFS='|' read -r t d s n th dd <<< "$l"
+      dd="${dd:-$DATASET_DIR}"
+      printf '  task: tag=%-18s think=%-5s limit=%-5s ds=%s\n        draft=%s\n        ds_dir=%s\n' "$t" "$th" "$n" "$s" "$d" "$dd"
+      [[ -f "${dd}/${s}.jsonl" ]] || echo "        [warn] 数据集文件不存在: ${dd}/${s}.jsonl"
       [[ -d "$d" ]] || echo "        [warn] 草稿目录不存在: $d"
     done
     return 0
@@ -214,15 +216,16 @@ online_run_tasks() {
   ROWS="$RESULTS_ROOT/.rows.tsv"
   : > "$ROWS"
 
-  local line draft_tag draft ds limit think rpt cur_draft=""
+  local line draft_tag draft ds limit think rpt cur_draft="" ds_dir
   for line in "${lines[@]}"; do
     line="${line%%$'\r'}"
     [[ -z "$line" || "${line:0:1}" == "#" ]] && continue
-    IFS='|' read -r draft_tag draft ds limit think <<< "$line"
+    IFS='|' read -r draft_tag draft ds limit think ds_dir <<< "$line"
+    ds_dir="${ds_dir:-$DATASET_DIR}"
     for rpt in $(seq 1 "$REPEAT"); do
       if [[ "$PER_TASK_RESTART" == "1" ]]; then
         online_start "$draft"; online_warmup
-        online_eval "$draft_tag" "$ds" "$limit" "$think" "$rpt"
+        online_eval "$draft_tag" "$ds" "$limit" "$think" "$rpt" "$ds_dir"
         online_stop
       else
         if [[ "$draft" != "$cur_draft" ]]; then
@@ -230,7 +233,7 @@ online_run_tasks() {
           online_start "$draft"; online_warmup
           cur_draft="$draft"
         fi
-        online_eval "$draft_tag" "$ds" "$limit" "$think" "$rpt"
+        online_eval "$draft_tag" "$ds" "$limit" "$think" "$rpt" "$ds_dir"
       fi
     done
   done
