@@ -447,14 +447,24 @@ def _percentile(vals: list[float], q: float) -> float | None:
 # LATENCY_DEBUG=1 会打印 metrics 的真实类型/字段名与直方图结构，用来适配不同 vllm 版本。
 _LAT_DEBUG = os.environ.get("LATENCY_DEBUG", "0") == "1"
 # 实测（v0.26.0 / RequestStateStats）字段名是 *_ts，不是 *_time；两种都兼容。
+# ⚠️ 时基不同：arrival_time 是 epoch 秒，而 queued_ts / scheduled_ts / first_token_ts /
+#    last_token_ts 是单调时钟 → 绝不能把 arrival_time 和 *_ts 相减（会得到 -1.78e9 这种垃圾值）。
+#    所以 TTFT 优先用 vLLM 自己算好的 first_token_latency，退而用 first_token_ts - queued_ts；
+#    E2E = TTFT + (last_token_ts - first_token_ts) 重构，不直接用 arrival_time。
 _LAT_FIELDS = {
     "arrival": ("arrival_time",),
+    "queued": ("queued_ts",),
     "scheduled": ("scheduled_ts", "first_scheduled_time"),
     "first": ("first_token_ts", "first_token_time"),
     "last": ("last_token_ts", "last_token_time", "finished_time"),
     "ntok": ("num_generation_tokens",),
     "corrupted": ("is_corrupted",),
 }
+_SANITY_MAX_S = 86400.0   # 超过一天就说明两个时间戳不在同一时基，丢弃
+
+
+def _sane(v) -> bool:
+    return v is not None and -1e-6 <= v <= _SANITY_MAX_S
 _HIST_PATTERNS = {
     "ttft": ("time_to_first_token",),
     "tpot": ("time_per_output_token",),
@@ -478,10 +488,11 @@ def _latency_stats(outputs) -> dict | None:
     TPOT = (last_token_time - first_token_time) / (num_generation_tokens - 1)
     E2E  = last_token_time - arrival_time
     """
-    ttft: list[float] = []          # first_token - arrival（含排队等待）
-    ttft_sched: list[float] = []    # first_token - scheduled（调度后的纯服务时间）
+    ttft: list[float] = []          # 含排队：first_token_latency，或 first_token_ts - queued_ts
+    ttft_sched: list[float] = []    # 调度后纯服务：first_token_ts - scheduled_ts
+    queue_wait: list[float] = []    # 排队等待：scheduled_ts - queued_ts
     tpot: list[float] = []
-    e2e: list[float] = []
+    e2e: list[float] = []           # TTFT + (last_token_ts - first_token_ts)
     debug_done = False
     n_with_metrics = 0
     n_corrupted = 0
@@ -504,21 +515,37 @@ def _latency_stats(outputs) -> dict | None:
         if vals["corrupted"] is True:
             n_corrupted += 1
             continue
-        arrival, first, last, ntok = vals["arrival"], vals["first"], vals["last"], vals["ntok"]
-        if arrival is None or first is None or last is None:
+        first, last, ntok = vals["first"], vals["last"], vals["ntok"]
+        sched, queued = vals["scheduled"], vals["queued"]
+        if first is None or last is None or last < first:
             continue
-        ttft.append(first - arrival)
-        e2e.append(last - arrival)
-        if vals["scheduled"] is not None and first >= vals["scheduled"]:
-            ttft_sched.append(first - vals["scheduled"])
-        if ntok and ntok > 1 and last >= first:
-            tpot.append((last - first) / (ntok - 1))
+        if _LAT_DEBUG and not debug_done:
+            print(f"[lat-debug] 样例时基: arrival_time={vals['arrival']} queued_ts={queued} "
+                  f"scheduled_ts={sched} first_token_ts={first} last_token_ts={last} "
+                  f"first_token_latency={_mfield(m, ('first_token_latency',))}", flush=True)
+
+        # TTFT（含排队）：优先 vLLM 算好的 first_token_latency；否则 first - queued（同为单调时钟）
+        ttft_v = _mfield(m, ("first_token_latency",))
+        if not _sane(ttft_v):
+            ttft_v = (first - queued) if (queued is not None and _sane(first - queued)) else None
+        if ttft_v is not None:
+            ttft.append(ttft_v)
+        if sched is not None and _sane(first - sched):
+            ttft_sched.append(first - sched)
+        if sched is not None and queued is not None and _sane(sched - queued):
+            queue_wait.append(sched - queued)
+        decode = last - first
+        if ttft_v is not None and _sane(ttft_v + decode):
+            e2e.append(ttft_v + decode)
+        if ntok and ntok > 1 and _sane(decode / (ntok - 1)):
+            tpot.append(decode / (ntok - 1))
     if _LAT_DEBUG:
         print(f"[lat-debug] outputs={len(outputs)} 带 metrics={n_with_metrics} "
               f"corrupted={n_corrupted} 有效延迟={len(ttft)}", flush=True)
-    if not ttft:
+    if not (ttft or tpot):
         return None
-    return {"n": len(ttft), "ttft": ttft, "ttft_sched": ttft_sched, "tpot": tpot, "e2e": e2e}
+    return {"n": max(len(ttft), len(tpot)), "ttft": ttft, "ttft_sched": ttft_sched,
+            "queue_wait": queue_wait, "tpot": tpot, "e2e": e2e}
 
 
 def _latency_summary_ms(vals: list[float]) -> dict | None:
@@ -608,7 +635,8 @@ def _print_latency(stats: dict | None, hist: dict | None, ms_per_token: float, b
 
     if stats:
         sched = f" | TTFT(调度后) {fmt(stats['ttft_sched'])}" if stats.get("ttft_sched") else ""
-        print(f"延迟: TTFT {fmt(stats['ttft'])}{sched} | TPOT {fmt(stats['tpot'])} | E2E {fmt(stats['e2e'])}  "
+        queue = f" | 排队 {fmt(stats['queue_wait'])}" if stats.get("queue_wait") else ""
+        print(f"延迟: TTFT {fmt(stats['ttft'])}{sched}{queue} | TPOT {fmt(stats['tpot'])} | E2E {fmt(stats['e2e'])}  "
               f"(n={stats['n']}, 来源=RequestOutput.metrics)")
         return "per_request"
     if hist:
@@ -774,6 +802,7 @@ def _run_bench(llm) -> int:
                 "n": lat["n"],
                 "ttft_ms": _latency_summary_ms(lat["ttft"]),
                 "ttft_sched_ms": _latency_summary_ms(lat.get("ttft_sched") or []),
+                "queue_wait_ms": _latency_summary_ms(lat.get("queue_wait") or []),
                 "tpot_ms": _latency_summary_ms(lat["tpot"]),
                 "e2e_ms": _latency_summary_ms(lat["e2e"]),
             }),
