@@ -77,7 +77,12 @@ core_bg() {
   mkdir -p "$log_root"
   local bg_log="$log_root/${log_prefix}-$(date +%Y%m%d_%H%M%S).log"
   nohup bash "$SELF" > "$bg_log" 2>&1 &
-  echo "后台运行: PID=$!"
+  local bg_pid=$!
+  # PID 落盘，方便之后在本地笔记/卡片里查（run_write_meta 重写时会保留这一行）
+  if [[ -n "${RUN_DIR:-}" && -d "${RUN_DIR}" ]]; then
+    echo "BG_PID=$bg_pid" >> "${RUN_DIR}/meta.env"
+  fi
+  echo "后台运行: PID=$bg_pid"
   echo "run 目录: ${RUN_DIR:-n/a}"
   echo "日志    : $bg_log"
   echo "进度    : tail -f $bg_log"

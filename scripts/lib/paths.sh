@@ -70,6 +70,9 @@ run_init() {
 # 写/刷新 meta.env 与 env.txt（run_tasks 开头会再刷一次，把 exp 脚本里定的口径也记上）
 run_write_meta() {
   [[ -n "${RUN_DIR:-}" && -d "${RUN_DIR}" ]] || return 0
+  # core_bg 在父进程里追加的 BG_PID 要保住（这里会整文件重写）
+  local bg_pid=""
+  [[ -f "${RUN_DIR}/meta.env" ]] && bg_pid="$(grep -m1 '^BG_PID=' "${RUN_DIR}/meta.env" 2>/dev/null | cut -d= -f2- || true)"
   {
     echo "# run meta（run_tasks 开始时会刷新）"
     echo "RUN_KIND=${RUN_KIND:-}"
@@ -83,6 +86,7 @@ run_write_meta() {
     echo "CMD=$0 ${*:-}"
     echo "GIT_COMMIT=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo n/a)"
     echo "GIT_DIRTY_FILES=$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+    [[ -n "$bg_pid" ]] && echo "BG_PID=$bg_pid"
   } > "${RUN_DIR}/meta.env"
   env | sort > "${RUN_DIR}/env.txt" 2>/dev/null || true
 }

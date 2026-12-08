@@ -21,6 +21,7 @@
 | `verify_al_repeat.sh` | 同一服务/实例内连跑 N 遍，看 AL 是否可复现 | `REPEAT=N` |
 | `offline-magetree-gsm8k-repro-20261204.sh` | 复现 MageTree(best_first, C=256) gsm8k 500 题 **AL=8.102**；beam 对照 8.170。口径来源 `notes/树投机后续优化计划.md`、`data-summary/magetree-experiment.md` | `bash ... bg`；`DRY_RUN=1` 只看口径；`METHOD=beam` / `CANDIDATE_SIZE=64` / `ENABLE_PREFIX_CACHING=0` 做对照。**默认 `DETERMINISM=legacy`**（历史基线是仅 `HCCL_DETERMINISTIC=strict`；`strict4` 下同配置是 8.291） |
 | `online_repro_35w_rollout_zh.sh` | 复现 run `0004` 的 35w_1205_rollout × agent_telechat_zh × think 开 **AL=4.0536 / pos 0.7739…0.2368**（每遍重启服务，`REPEAT=3`） | `DSH_ENV=env/server1.env D35W_ROLLOUT=... bash ... bg`；`REPEAT=1` 只跑一遍 |
+| `run-card-20261208.sh` | 打印可直接贴进本地笔记的 run 卡片：启动命令（按 `env.txt` 重建）、PID、日志路径、`tail -f` 命令、状态 | `bash scripts/tmp/run-card-20261208.sh [exp/0010\|0010]`；不传则列全部 |
 | `run-index-20261208.sh` | 扫 `$RUN_ROOT/{exp,tmp,misc}/*/meta.env` + `results/*summary.csv`，生成 `$RUN_ROOT/INDEX.md`（编号/时间/脚本/主机/commit/任务数/状态/AL 概览），替代手抄的「进程池」 | `bash scripts/tmp/run-index-20261208.sh`；`RUN_ROOT=...` 换根目录。只覆盖带 `meta.env` 的新 run |
 
 典型用法（定位「同实例第二遍为什么漂」）：
