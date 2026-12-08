@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
 """Stage timing with the *legacy* (v1) boundary definitions, batch-aware.
 
-Why: magetree-experiment.md's stage table was produced by parse_stage_timing.py
-(v1) at batch=1 / TP=4. Its boundaries differ from v2's, so v2's stage numbers
-cannot be dropped into that table column by column. This script keeps v1's exact
-formulas but (a) scales the anchor token dims by --batch, (b) detects the vocab
-shard / hidden dims from the data (TP=16 gives shard 8192, TP=4 gives 32768) and
-(c) works inside combine-to-combine cycle windows instead of pairing anchor lists
-by index, which silently mis-pairs as soon as one anchor has an extra hit.
+Why: magetree-experiment.md's stage table came from parse_stage_timing.py (v1) at
+batch=1 / TP=4. v2's boundaries differ, so v2's numbers cannot be dropped into that
+table column by column. This script keeps v1's exact formulas but
+  (a) scales the anchor token dims by --batch,
+  (b) detects the vocab shard / target hidden from the data (TP=16 -> 8192, TP=4 -> 32768),
+  (c) works inside v1 cycle windows [draft Embedding, next draft Embedding) and looks up
+      every other anchor by *first occurrence inside the window*, instead of pairing
+      anchor lists by index (which silently mis-pairs as soon as one list has an extra hit).
 
-v1 boundaries (linear):
-  s1 draft 前向      chain Embedding            -> op after last AddRmsNormBias before chain lm_head
-  s2 建树/markov      that op                    -> combine   (chain lm_head + draft steps + combine)
-  s5 verify 前准备    combine                    -> verify Embedding
-  s6 verify 40层前向  verify Embedding           -> op after last RmsNorm before verify lm_head
-  s7 verify 收尾      that op                    -> next chain Embedding
-  total              chain Embedding            -> next chain Embedding
-Tree adds s3 树布局 (prune -> gather) and s4 树 mask (gather -> first Fill after mask TensorMove).
+Observed anatomy (batch=4, num_spec=15, budget=16):
+  linear  draft Embedding(4*ns) -> draft lm_head -> [markov 15 steps] -> COMBINE
+          -> VERIFY Embedding(4*(1+ns)) -> verify lm_head -> next draft Embedding
+  tree    draft Embedding(4*ns) -> draft lm_head -> PRUNE(build) -> IndexPut(layout)
+          -> COMBINE -> GATHER -> mask TensorMove -> Fill -> VERIFY Embedding(4*(1+budget))
+          -> verify lm_head -> next draft Embedding
+
+v1 stage boundaries:
+  s1 draft 前向      draft Embedding   -> op after last AddRmsNormBias before draft lm_head
+  s2 建树/markov      that op           -> (tree) op before first IndexPutImpl after PRUNE
+                                          (linear) COMBINE
+  s3 树布局           (tree) that op    -> GATHER
+  s4 树 mask          (tree) GATHER     -> first Fill after the mask TensorMove
+  s5 verify 前准备    (tree) that Fill  / (linear) COMBINE  -> verify Embedding
+  s6 verify 40层前向  verify Embedding  -> op after last RmsNorm before verify lm_head
+  s7 verify 收尾      that op           -> next draft Embedding
+  total               draft Embedding   -> next draft Embedding
 
 Usage:
     python3 parse_stage_timing_legacy.py <kernel_details.csv> --num-spec 15 --budget 16 \
@@ -93,7 +103,7 @@ def parse(csv_path, num_spec, budget, batch=1, skip_steps=0):
         return None
     ts_of = {r[0]: r[1] for r in rows}
 
-    # vocab 分片按出现次数选；hidden 取最大值（draft 的小 hidden 出现次数更多）
+    # vocab 分片按出现次数选；target hidden 取最大值（draft/markov 的小 hidden 出现次数更多）
     voc, hid = collections.Counter(), collections.Counter()
     for _rn, _ts, nm, sh in rows:
         if "Embedding" in nm:
@@ -105,21 +115,21 @@ def parse(csv_path, num_spec, budget, batch=1, skip_steps=0):
         print("  [parse] 找不到 Embedding 形状，无法推断 vocab 分片 / hidden", file=sys.stderr)
         return None
     V, TH = max(voc, key=voc.get), max(hid)
-    CT = batch * num_spec                 # chain / markov 宽度
+    CT = batch * num_spec                 # draft / chain 宽度
     VT = batch * (1 + num_spec)           # linear verify 宽度
     VT_TREE = batch * (1 + budget)        # tree verify 宽度
 
-    def is_emb(sh, hid_, tok):
+    def is_emb(sh, tok):
         d = dims(sh)
-        return len(d) >= 2 and d[0] == [V, hid_] and d[1] in ([tok], [tok, 1])
+        return len(d) >= 2 and d[0] == [V, TH] and d[1] in ([tok], [tok, 1])
 
-    def is_lm(sh, tok, hid_):
+    def is_lm(sh, tok):
         d = dims(sh)
-        return len(d) >= 2 and d[0] == [tok, hid_] and d[1] == [V, hid_]
+        return len(d) >= 2 and d[0] == [tok, TH] and d[1] == [V, TH]
 
-    comb, ve, vl, ce, cl = [], [], [], [], []
-    prune, gather, fills = [], [], []
-    addnorm, rmsnorm, idxput = [], [], []
+    draft_emb, draft_lm, verify_emb, verify_lm = [], [], [], []
+    comb, prune, gather, tmove = [], [], [], []
+    addnorm, rmsnorm, idxput, fills = [], [], [], []
     for rn_, ts, nm, sh in rows:
         if nm == "_combine_sampled_and_draft_tokens_kernel":
             comb.append((rn_, ts))
@@ -127,57 +137,59 @@ def parse(csv_path, num_spec, budget, batch=1, skip_steps=0):
             prune.append((rn_, ts))
         elif nm == "_gather_block_tables_kernel":
             gather.append((rn_, ts))
-        elif "Embedding" in nm and (is_emb(sh, TH, VT) or is_emb(sh, TH, VT_TREE)):
-            ve.append((rn_, ts))
-        elif "Embedding" in nm and is_emb(sh, TH, CT):
-            ce.append((rn_, ts))
-        elif "MatMul" in nm and (is_lm(sh, VT, TH) or is_lm(sh, VT_TREE, TH)):
-            vl.append((rn_, ts))
-        elif "MatMul" in nm and is_lm(sh, CT, TH):
-            cl.append((rn_, ts))
+        elif "TensorMove" in nm:
+            tmove.append((rn_, ts))
+        elif "Embedding" in nm and is_emb(sh, CT):
+            draft_emb.append((rn_, ts))
+        elif "Embedding" in nm and (is_emb(sh, VT) or is_emb(sh, VT_TREE)):
+            verify_emb.append((rn_, ts))
+        elif "MatMul" in nm and is_lm(sh, CT):
+            draft_lm.append((rn_, ts))
+        elif "MatMul" in nm and (is_lm(sh, VT) or is_lm(sh, VT_TREE)):
+            verify_lm.append((rn_, ts))
         if "AddRmsNormBias" in nm:
             addnorm.append(rn_)
         if nm == "RmsNorm" or ("RmsNorm" in nm and "AddRmsNorm" not in nm):
             rmsnorm.append(rn_)
-        if nm == "Fill" or nm.startswith("aclnnInplaceFillScalar"):
-            fills.append(rn_)
         if "IndexPutImpl" in nm:
             idxput.append(rn_)
+        if nm == "Fill" or nm.startswith("aclnnInplaceFillScalar"):
+            fills.append(rn_)
 
-    if len(comb) < 2:
-        print(f"  [parse] combine 锚点不足（{len(comb)}）", file=sys.stderr)
+    if len(draft_emb) < 2:
+        print(f"  [parse] draft Embedding 锚点不足（{len(draft_emb)}），无法切 cycle", file=sys.stderr)
+        print(f"  [parse] 推断 vocab_shard={V} target_hidden={TH}，期望 draft token 维 {CT}", file=sys.stderr)
         return None
+
+    is_tree = bool(prune)
 
     def after(lst, before_rn):
         j = bisect.bisect_left(lst, before_rn) - 1
         return ts_of[lst[j] + 1] if j >= 0 and lst[j] + 1 in ts_of else None
 
     S = {k: [] for k in STAGE_KEYS}
+    totals = []
     bad = 0
-    is_tree = bool(prune)
-    for i in range(len(comb) - 1):
-        lo, hi, c0, c1 = comb[i][0], comb[i + 1][0], comb[i][1], comb[i + 1][1]
+    for i in range(len(draft_emb) - 1):
+        lo, hi = draft_emb[i][0], draft_emb[i + 1][0]
+        t_de, t_next = draft_emb[i][1], draft_emb[i + 1][1]
 
-        def first(lst):
+        def first(lst, after_rn=None):
             for rn_, ts in lst:
-                if lo <= rn_ < hi:
+                if lo <= rn_ < hi and (after_rn is None or rn_ > after_rn):
                     return (rn_, ts)
             return None
 
-        v_e, v_l, c_e, c_l = first(ve), first(vl), first(ce), first(cl)
-        if not all([v_e, v_l, c_e, c_l]):
+        d_l, v_e, v_l = first(draft_lm), first(verify_emb), first(verify_lm)
+        if not all([d_l, v_e, v_l]):
             bad += 1
             continue
-        p7 = after(rmsnorm, v_l[0])
-        p2 = after(addnorm, c_l[0])
-        if p7 is None or p2 is None:
+        p2 = after(addnorm, d_l[0])      # 建树/markov 起点
+        p7 = after(rmsnorm, v_l[0])      # verify 收尾起点
+        if p2 is None or p7 is None:
             bad += 1
             continue
-        S["s5"].append((v_e[1] - c0) / 1000)
-        S["s6"].append((p7 - v_e[1]) / 1000)
-        S["s7"].append((c_e[1] - p7) / 1000)
-        S["s1"].append((p2 - c_e[1]) / 1000)
-        S["s2"].append((c1 - p2) / 1000)
+        s1 = (p2 - t_de) / 1000
         if is_tree:
             pr, ga = first(prune), first(gather)
             if not pr or not ga:
@@ -185,33 +197,48 @@ def parse(csv_path, num_spec, budget, batch=1, skip_steps=0):
                 continue
             j = bisect.bisect_right(idxput, pr[0])
             s3s = ts_of.get(idxput[j] - 1) if j < len(idxput) else None
-            jf = bisect.bisect_right(fills, ga[0])
-            s5s = ts_of.get(fills[jf]) if jf < len(fills) else None
-            if s3s is None or s5s is None:
+            tm = first(tmove, after_rn=ga[0])           # mask TensorMove（gather 之后第一个）
+            jf = bisect.bisect_right(fills, tm[0]) if tm else -1
+            f_ts = ts_of.get(fills[jf]) if 0 <= jf < len(fills) else None
+            if s3s is None or f_ts is None:
                 bad += 1
                 continue
+            S["s2"].append((s3s - p2) / 1000)
             S["s3"].append((ga[1] - s3s) / 1000)
-            S["s4"].append((s5s - ga[1]) / 1000)
+            S["s4"].append((f_ts - ga[1]) / 1000)
+            S["s5"].append((v_e[1] - f_ts) / 1000)
+        else:
+            cb = first(comb)
+            if not cb:
+                bad += 1
+                continue
+            S["s2"].append((cb[1] - p2) / 1000)
+            S["s5"].append((v_e[1] - cb[1]) / 1000)
+        S["s1"].append(s1)
+        S["s6"].append((p7 - v_e[1]) / 1000)
+        S["s7"].append((t_next - p7) / 1000)
+        totals.append((t_next - t_de) / 1000)
 
-    if not S["s1"]:
+    if not totals:
         print("  [parse] 没有完整 cycle", file=sys.stderr)
         return None
 
     if skip_steps > 0:
         for k in list(S):
             S[k] = S[k][skip_steps:]
+        totals = totals[skip_steps:]
         S = {k: v for k, v in S.items() if v}
-        if "s1" not in S:
+        if not totals:
             print(f"  [parse] skip-steps={skip_steps} 之后没有剩余 cycle", file=sys.stderr)
             return None
 
     stats = {k: {"median": st.median(v), "p10": percentile(v, 0.10), "p90": percentile(v, 0.90), "n": len(v)}
              for k, v in S.items() if v}
-    tot = st.median([sum(S[k][i] for k in S if S[k]) for i in range(len(S["s1"]))])
-    return {"cycles": len(S["s1"]), "bad": bad, "skipped": skip_steps, "batch": batch, "tree": is_tree,
-            "detected": {"vocab_shard": V, "target_hidden": TH, "chain_tokens": CT,
+    return {"cycles": len(totals), "bad": bad, "skipped": skip_steps, "batch": batch, "tree": is_tree,
+            "detected": {"vocab_shard": V, "target_hidden": TH, "draft_tokens": CT,
                          "verify_tokens": [VT, VT_TREE]},
-            "stage_stats": stats, "total_median": tot}
+            "stage_stats": stats, "total_median": st.median(totals),
+            "total_range": [min(totals), max(totals)]}
 
 
 def main():
@@ -235,19 +262,21 @@ def main():
 
     d = r["detected"]
     print(f"  [parse] cycles={r['cycles']} bad={r['bad']} skipped={r['skipped']} batch={args.batch} "
-          f"tree={r['tree']} vocab_shard={d['vocab_shard']} hidden={d['target_hidden']}")
-    # 完整性告警：--batch 选错时，尾步里恰好有那个 batch 的 shape，会「静默只解析出一小部分 cycle」
+          f"tree={r['tree']} vocab_shard={d['vocab_shard']} hidden={d['target_hidden']} "
+          f"draft_tok={d['draft_tokens']} verify_tok={d['verify_tokens']}")
+    # --batch 选错时只会命中少数尾步 cycle（它们的 shape 恰好等于那个 batch）→ 明确告警
     total_w = r["cycles"] + r["bad"]
-    if total_w and r["bad"] / total_w > 0.5:
-        print(f"  [WARN] 只有 {r['cycles']}/{total_w} 个 cycle 完整 —— --batch={args.batch} 很可能不对"
-              f"（期望 token 维 chain={d['chain_tokens']} verify={d['verify_tokens']}）", file=sys.stderr)
+    if (total_w and r["bad"] / total_w > 0.5) or r["cycles"] < 20:
+        print(f"  [WARN] 完整 cycle 只有 {r['cycles']} 个（bad={r['bad']}）—— --batch={args.batch} 很可能不对",
+              file=sys.stderr)
     print(f"  {'阶段':<16s} {'median':>8s} {'p10':>8s} {'p90':>8s}")
     for k in STAGE_KEYS:
         if k in r["stage_stats"]:
             s = r["stage_stats"][k]
             print(f"  {STAGE_LABELS[k]:<16s} {s['median']:8.2f} {s['p10']:8.2f} {s['p90']:8.2f}")
-    print(f"  {'合计':<16s} {r['total_median']:8.2f}")
-    print(f"  ms/token = 合计 / (batch*(1+num_spec)) = {r['total_median'] / (args.batch * (1 + args.num_spec)):.3f}")
+    print(f"  {'合计':<16s} {r['total_median']:8.2f}   (跨 cycle {r['total_range'][0]:.2f}–{r['total_range'][1]:.2f})")
+    vtok = d["verify_tokens"][1] if r["tree"] else d["verify_tokens"][0]
+    print(f"  ms/token = 合计 / {vtok} = {r['total_median'] / vtok:.3f}")
     print(f"  ms/step(单请求等效) = 合计 / batch = {r['total_median'] / args.batch:.2f}")
 
     if args.json:
