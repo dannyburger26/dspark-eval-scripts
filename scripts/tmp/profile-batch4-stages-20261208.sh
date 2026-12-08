@@ -17,7 +17,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BENCH_PY="${BENCH_PY:-$REPO_ROOT/scripts/offline_tree_bench.py}"
-PARSE_PY="${PARSE_PY:-$REPO_ROOT/scripts/parse_stage_timing.py}"
+PARSE_PY="${PARSE_PY:-$REPO_ROOT/scripts/parse_stage_timing_v2.py}"   # v2：自动识别 vocab 分片/hidden，按 combine 切 cycle；v1 仅用于历史 batch=1 CSV
 
 SELF="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
 source "$REPO_ROOT/scripts/lib/paths.sh"
@@ -149,20 +149,10 @@ mp = os.environ.get("MEASURED_JSON") or ""
 if mp and os.path.exists(mp):
     measured = json.load(open(mp, encoding="utf-8"))
 
-STAGES = [
-    ("draft_forward", "draft 前向"),
-    ("build", "建树/markov"),
-    ("layout", "树布局"),
-    ("mask", "树 mask"),
-    ("pre_verify", "verify 前准备"),
-    ("verify_forward", "verify 40 层前向"),
-    ("post_verify", "verify 收尾"),
-    ("total", "合计"),
-]
+TOTAL = "合计"
 
 
 def norm_mode(m):
-    """目录名用下划线（tree_best_first）→ 还原成 tree:best_first。"""
     return m.replace("tree_", "tree:", 1) if m.startswith("tree_") else m
 
 
@@ -185,70 +175,93 @@ def measured_for(tag):
 runs = {}
 for path in sorted(glob.glob(os.path.join(out_dir, "profile_*", "stage_*.json"))):
     tag = os.path.basename(os.path.dirname(path)).replace("profile_", "")
-    d = json.load(open(path, encoding="utf-8"))
-    runs.setdefault(tag, []).append(d)
+    runs.setdefault(tag, []).append(json.load(open(path, encoding="utf-8")))
 
-# 按 MODES 声明顺序排（没声明的按字母序追加）
 order = [m.replace(":", "_") for m in os.environ.get("MODES", "").split()]
 runs = {k: runs[k] for k in order if k in runs} | {k: v for k, v in runs.items() if k not in order}
-
 if not runs:
     raise SystemExit("[err] 没有任何解析结果（检查各模式 profile 日志）")
 
-# ---- stage_summary.csv（逐遍原始）----
+stage_names = []
+for ds in runs.values():
+    for d in ds:
+        for k in d.get("stage_stats", {}):
+            if k != TOTAL and k not in stage_names:
+                stage_names.append(k)
+cols = stage_names + [TOTAL]
+
 with open(os.path.join(out_dir, "stage_summary.csv"), "w", newline="", encoding="utf-8") as f:
     w = csv.writer(f)
-    w.writerow(["mode", "pass", "steps", "bad", "skipped", "batch"]
-               + [f"{k}_median" for k, _ in STAGES] + [f"{k}_p10" for k, _ in STAGES] + [f"{k}_p90" for k, _ in STAGES])
+    w.writerow(["mode", "pass", "cycles", "bad", "skipped", "batch"]
+               + [f"{k}_median" for k in cols] + [f"{k}_p10" for k in cols] + [f"{k}_p90" for k in cols])
     for tag, ds in runs.items():
         for i, d in enumerate(ds, 1):
-            s = d["stage_stats"]
-            w.writerow([tag, i, d["steps"], d["bad"], d["skipped"], d["batch"]]
-                       + [f"{s[k]['median']:.4f}" for k, _ in STAGES]
-                       + [f"{s[k]['p10']:.4f}" for k, _ in STAGES]
-                       + [f"{s[k]['p90']:.4f}" for k, _ in STAGES])
+            st_ = d.get("stage_stats", {})
+            w.writerow([tag, i, d.get("cycles"), d.get("bad"), d.get("skipped"), d.get("batch")]
+                       + [f"{st_[k]['median']:.4f}" if k in st_ else "" for k in cols]
+                       + [f"{st_[k]['p10']:.4f}" if k in st_ else "" for k in cols]
+                       + [f"{st_[k]['p90']:.4f}" if k in st_ else "" for k in cols])
 
 
 def med_of(tag, key):
-    return st.median([d["stage_stats"][key]["median"] for d in runs[tag]])
+    vs = [d["stage_stats"][key]["median"] for d in runs[tag] if key in d.get("stage_stats", {})]
+    return st.median(vs) if vs else None
+
+
+def rng_of(tag, key):
+    vs = [d["stage_stats"][key]["median"] for d in runs[tag] if key in d.get("stage_stats", {})]
+    return (min(vs), max(vs)) if len(vs) > 1 else None
 
 
 L = []
 L.append(f"# 算子级阶段时延（batch={batch} 固定形状）")
 L.append("")
-L.append(f"> run：`{run_dir}`；每模式 profile {repeat} 遍、每遍丢弃前 {os.environ.get('SKIP_STEPS', '?')} 步；跨遍取中位数。")
+L.append(f"> run：`{run_dir}`；每模式 profile {repeat} 遍、每遍丢弃前 {os.environ.get('SKIP_STEPS', '?')} 个 cycle；跨遍取中位数。")
 L.append(f"> 形状固定：{batch} 条相同 prompt + ignore_eos/min_tokens（等长输出）+ max_num_seqs={batch}。")
-L.append("> ⚠️ 与 `data-summary/magetree-experiment.md` 第二节（batch=1）的量纲不同：")
-L.append(f"> 这里的 ms/step 是 **batch={batch} 的一个引擎 step**；单请求等效 = 合计 / {batch}。")
+L.append("> 解析器 v2：自动识别 vocab 分片/hidden 维，按 `_combine_sampled_and_draft_tokens_kernel` 切 cycle；")
+L.append("> 阶段 = cycle 内相邻 anchor 的墙钟 span（含全部 kernel 与间隙），不完整 cycle 整段丢弃。")
+L.append(f"> ⚠️ profiling 会放大绝对值（仅用于同口径相对比较）；ms/step 是 **batch={batch} 的一个引擎 step**，")
+L.append(f"> 单请求等效 = 合计 / {batch}。与 `magetree-experiment.md` 第二节（batch=1）量纲不同。")
 L.append("")
-L.append("## 一、阶段时延（ms/step，跨遍中位数）")
+
+L.append("## 一、阶段时延（ms/step，跨遍中位数，括号内为占比）")
 L.append("")
-L.append("| 模式 | " + " | ".join(label for _, label in STAGES) + " |")
-L.append("|---|" + "---:|" * len(STAGES))
+L.append("| 模式 | " + " | ".join(cols) + " |")
+L.append("|---|" + "---:|" * len(cols))
+for tag in runs:
+    tot = med_of(tag, TOTAL) or float("nan")
+    cells = []
+    for k in cols:
+        v = med_of(tag, k)
+        if v is None:
+            cells.append("-")
+        elif k == TOTAL:
+            cells.append(f"**{v:.2f}**")
+        else:
+            cells.append(f"{v:.2f} ({v / tot * 100:.1f}%)")
+    L.append(f"| {mode_label(tag)} | " + " | ".join(cells) + " |")
+L.append("")
+
+L.append("## 二、跨遍离散度（各阶段 median 的 min–max）")
+L.append("")
+L.append("| 模式 | " + " | ".join(cols) + " |")
+L.append("|---|" + "---:|" * len(cols))
 for tag in runs:
     cells = []
-    for k, _ in STAGES:
-        v = med_of(tag, k)
-        cells.append(f"**{v:.2f}**" if k == "total" else f"{v:.2f}")
+    for k in cols:
+        r = rng_of(tag, k)
+        cells.append("-" if r is None else f"{r[0]:.2f}–{r[1]:.2f}")
     L.append(f"| {mode_label(tag)} | " + " | ".join(cells) + " |")
 L.append("")
-L.append("## 二、跨遍离散度（各 stage median 的 min–max）")
-L.append("")
-L.append("| 模式 | " + " | ".join(label for _, label in STAGES) + " |")
-L.append("|---|" + "---:|" * len(STAGES))
-for tag, ds in runs.items():
-    cells = []
-    for k, _ in STAGES:
-        vs = [d["stage_stats"][k]["median"] for d in ds]
-        cells.append("-" if len(vs) < 2 else f"{min(vs):.2f}–{max(vs):.2f}")
-    L.append(f"| {mode_label(tag)} | " + " | ".join(cells) + " |")
-L.append("")
+
 L.append("## 三、单请求等效 + 一致性校验")
 L.append("")
 L.append("| 模式 | ms/step(batch=%d) | ms/step(单请求等效) | 实测 ms/step等效 | Δ%% |" % batch)
 L.append("|---|---:|---:|---:|---:|")
 for tag in runs:
-    tot = med_of(tag, "total")
+    tot = med_of(tag, TOTAL)
+    if tot is None:
+        continue
     per_req = tot / batch
     m = measured_for(tag)
     if m.get("al") and m.get("thr"):
@@ -259,18 +272,19 @@ for tag in runs:
         L.append(f"| {mode_label(tag)} | {tot:.2f} | {per_req:.2f} | - | - |")
 L.append("")
 L.append("> 实测 ms/step等效 = (1000 / 输出吞吐) × AL，来自同 batch 的 bench 跑；")
-L.append("> 要填这一列就传 `MEASURED_JSON=<json>`，格式 `{\"linear\": {\"al\": 6.858, \"thr\": 556.7}, ...}`。")
-L.append("> 两者差应在几个 % 内；差很大说明 profile 窗口不代表稳态（prefill 混入 / host gap 大 / 退回 eager）。")
+L.append("> 传 `MEASURED_JSON=<json>` 填这一列，格式 `{\"linear\": {\"al\": 6.858, \"thr\": 556.7}, ...}`。")
+L.append("> profiling 会放大绝对值，Δ% 为正（几十 % 量级）属正常；重点看**同口径下各模式的相对关系**。")
 L.append("")
+
 L.append("## 四、原始逐遍数据")
 L.append("")
-L.append("| 模式 | 遍 | steps | bad | skipped | 合计 median | p10 | p90 |")
+L.append("| 模式 | 遍 | cycles | bad | skipped | 合计 median | p10 | p90 |")
 L.append("|---|---:|---:|---:|---:|---:|---:|---:|")
 for tag, ds in runs.items():
     for i, d in enumerate(ds, 1):
-        s = d["stage_stats"]["total"]
-        L.append(f"| {mode_label(tag)} | {i} | {d['steps']} | {d['bad']} | {d['skipped']} | "
-                 f"{s['median']:.2f} | {s['p10']:.2f} | {s['p90']:.2f} |")
+        s_ = d.get("stage_stats", {}).get(TOTAL, {})
+        L.append(f"| {mode_label(tag)} | {i} | {d.get('cycles')} | {d.get('bad')} | {d.get('skipped')} | "
+                 f"{s_.get('median', float('nan')):.2f} | {s_.get('p10', float('nan')):.2f} | {s_.get('p90', float('nan')):.2f} |")
 L.append("")
 
 open(os.path.join(out_dir, "stage_summary.md"), "w", encoding="utf-8").write("\n".join(L))
