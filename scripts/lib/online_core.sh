@@ -170,6 +170,24 @@ online_summarize() {
   echo "汇总: $RESULTS_ROOT/online_summary.csv"
 }
 
+# 任务过滤：ONLY_DATASETS=ds1,ds2 只跑这些数据集；ONLY_THINK=true|false 只跑一种 think 状态。
+# 用来做单格对照（如串行 vs 并发16），不必改脚本或等全部任务跑完。
+online_task_selected() {
+  local ds="$1" think="$2" want found
+  if [[ -n "${ONLY_DATASETS:-}" ]]; then
+    found=0
+    local IFS=,
+    for want in $ONLY_DATASETS; do
+      [[ "$want" == "$ds" ]] && { found=1; break; }
+    done
+    [[ $found -eq 1 ]] || return 1
+  fi
+  if [[ -n "${ONLY_THINK:-}" && "$ONLY_THINK" != "$think" ]]; then
+    return 1
+  fi
+  return 0
+}
+
 # ---------------- 主流程 ----------------
 # 从 stdin 读任务清单（草稿标签|草稿路径|数据集|条数|think[|数据集目录]），逐个跑。
 # 第 6 列可选：数据集所在目录，缺省用 $DATASET_DIR（用于一次跑跨目录的多套数据集）。
@@ -197,17 +215,22 @@ online_run_tasks() {
       "PER_TASK_RESTART" "$PER_TASK_RESTART" \
       "FORCE" "$FORCE" \
       "EVAL_PY" "$EVAL_PY" \
-      "VENV_PY" "$VENV_PY"
-    local l t d s n th dd
+      "VENV_PY" "$VENV_PY" \
+      "ONLY_DATASETS" "${ONLY_DATASETS:-（不过滤）}" \
+      "ONLY_THINK" "${ONLY_THINK:-（不过滤）}"
+    local l t d s n th dd kept=0
     for l in "${lines[@]}"; do
       l="${l%%$'\r'}"
       [[ -z "$l" || "${l:0:1}" == "#" ]] && continue
       IFS='|' read -r t d s n th dd <<< "$l"
+      online_task_selected "$s" "$th" || continue
+      kept=$((kept + 1))
       dd="${dd:-$DATASET_DIR}"
       printf '  task: tag=%-18s think=%-5s limit=%-5s ds=%s\n        draft=%s\n        ds_dir=%s\n' "$t" "$th" "$n" "$s" "$d" "$dd"
       [[ -f "${dd}/${s}.jsonl" ]] || echo "        [warn] 数据集文件不存在: ${dd}/${s}.jsonl"
       [[ -d "$d" ]] || echo "        [warn] 草稿目录不存在: $d"
     done
+    [[ $kept -gt 0 ]] || { echo "[ERR] 过滤条件没匹配到任何任务（ONLY_DATASETS=${ONLY_DATASETS:-} ONLY_THINK=${ONLY_THINK:-}）" >&2; exit 1; }
     return 0
   fi
 
@@ -216,11 +239,13 @@ online_run_tasks() {
   ROWS="$RESULTS_ROOT/.rows.tsv"
   : > "$ROWS"
 
-  local line draft_tag draft ds limit think rpt cur_draft="" ds_dir
+  local line draft_tag draft ds limit think rpt cur_draft="" ds_dir kept=0
   for line in "${lines[@]}"; do
     line="${line%%$'\r'}"
     [[ -z "$line" || "${line:0:1}" == "#" ]] && continue
     IFS='|' read -r draft_tag draft ds limit think ds_dir <<< "$line"
+    online_task_selected "$ds" "$think" || continue
+    kept=$((kept + 1))
     ds_dir="${ds_dir:-$DATASET_DIR}"
     for rpt in $(seq 1 "$REPEAT"); do
       if [[ "$PER_TASK_RESTART" == "1" ]]; then
@@ -238,6 +263,7 @@ online_run_tasks() {
     done
   done
 
+  [[ $kept -gt 0 ]] || { echo "[ERR] 过滤条件没匹配到任何任务（ONLY_DATASETS=${ONLY_DATASETS:-} ONLY_THINK=${ONLY_THINK:-}）" >&2; exit 1; }
   [[ "$PER_TASK_RESTART" != "1" && -n "$cur_draft" ]] && online_stop
   online_summarize
   echo "==== ALL DONE ===="
