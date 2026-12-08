@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 生成 run 索引：扫 $RUN_ROOT/{exp,tmp,misc}/<编号>_<脚本>/ 下的 meta.env 与 results/*summary.csv，
+# 生成 run 索引：扫 $RUN_ROOT/{exp,tmp,misc}/<编号>_<脚本>/ 下的 meta.env 与 results 里的汇总 CSV，
 # 写 $RUN_ROOT/INDEX.md 并打印到 stdout。零手写，用来替代手抄的「进程池」。
 #
 # 用法：
@@ -14,7 +14,7 @@ RUN_ROOT="${RUN_ROOT:-${WORK_ROOT:-/hpfs/yfb}/runs}"
 [[ -d "$RUN_ROOT" ]] || { echo "[err] RUN_ROOT 不存在: $RUN_ROOT" >&2; exit 1; }
 
 python3 - "$RUN_ROOT" <<'PY'
-import csv, glob, os, subprocess, sys
+import csv, glob, os, re, subprocess, sys
 
 root = sys.argv[1]
 
@@ -30,63 +30,114 @@ def tail_text(path, nbytes=65536):
         return ""
 
 
-def is_running(name):
+def read_kv(path):
+    kv = {}
     try:
-        return subprocess.run(["pgrep", "-f", name], capture_output=True).returncode == 0
+        for line in open(path, encoding="utf-8", errors="replace"):
+            line = line.rstrip("\n")
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
     except OSError:
-        return False
+        pass
+    return kv
+
+
+def script_running(script_path, name):
+    """只认「正在执行这个脚本」的进程：命令行里出现 脚本路径 或 'bash <name>.sh'。
+    不能用宽泛的 pgrep -f <name>——终端里 tail -f <run 目录>/log/... 也会命中。"""
+    pats = []
+    if script_path and script_path != "n/a":
+        pats.append(re.escape(script_path))
+    pats.append(r"bash[ \t]+[^ \t]*" + re.escape(name) + r"\.sh")
+    for p in pats:
+        try:
+            r = subprocess.run(["pgrep", "-f", p], capture_output=True)
+        except OSError:
+            return False
+        if r.returncode == 0:
+            return True
+    return False
+
+
+def collect_results(d):
+    """results/ 下的汇总 CSV：兼容 online/offline summary.csv 与各脚本自产的 csv。"""
+    n_tasks = n_fail = 0
+    als = []
+    files = sorted(set(glob.glob(os.path.join(d, "results", "*.csv"))
+                       + glob.glob(os.path.join(d, "results", "*", "*.csv"))))
+    for c in files:
+        try:
+            with open(c, newline="", encoding="utf-8") as f:
+                for r in csv.DictReader(f):
+                    if not r:
+                        continue
+                    has_al = any(k in r for k in ("AL", "acceptance_length", "al"))
+                    has_status = "status" in r
+                    if not (has_al or has_status):
+                        continue
+                    n_tasks += 1
+                    if has_status and (r.get("status") or "").upper() != "OK":
+                        n_fail += 1
+                    for k in ("AL", "acceptance_length", "al"):
+                        try:
+                            als.append(float(r[k]))
+                            break
+                        except (KeyError, TypeError, ValueError):
+                            continue
+        except (OSError, csv.Error):
+            pass
+    return n_tasks, n_fail, als
 
 
 rows = []
-for meta in sorted(glob.glob(os.path.join(root, "*", "*", "meta.env")), reverse=True):
+for meta in glob.glob(os.path.join(root, "*", "*", "meta.env")):
     d = os.path.dirname(meta)
-    kv = {}
-    for line in open(meta, encoding="utf-8", errors="replace"):
-        line = line.rstrip("\n")
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        kv[k.strip()] = v.strip()
-
+    kind = os.path.basename(os.path.dirname(d))
     base = os.path.basename(d)
+    kv = read_kv(meta)
+
     rid = kv.get("RUN_ID") or base.split("_", 1)[0]
     name = kv.get("RUN_NAME") or base.split("_", 1)[-1]
     ts = kv.get("RUN_TS", "")
     if len(ts) == 15 and ts[8] == "_":            # 20261208_143634
-        ts = f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]} {ts[9:11]}:{ts[11:13]}"
-    host = (kv.get("HOST") or "").split(".")[0]
+        ts_h = f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]} {ts[9:11]}:{ts[11:13]}"
+    else:
+        ts_h = ts
+    host = kv.get("HOST", "")
+    env_kv = read_kv(os.path.join(d, "env.txt"))
+    if host in ("", "n/a"):
+        host = env_kv.get("HOSTNAME", "") or "n/a"
+    host = host.split(".")[0]
     commit = kv.get("GIT_COMMIT", "")
     if kv.get("GIT_DIRTY_FILES", "0") not in ("", "0"):
         commit += "*"
 
-    n_tasks = n_fail = 0
-    als = []
-    for c in glob.glob(os.path.join(d, "results", "*summary.csv")):
-        try:
-            with open(c, newline="", encoding="utf-8") as f:
-                for r in csv.DictReader(f):
-                    n_tasks += 1
-                    if (r.get("status") or "").upper() != "OK":
-                        n_fail += 1
-                    try:
-                        als.append(float(r["AL"]))
-                    except (KeyError, TypeError, ValueError):
-                        pass
-        except OSError:
-            pass
-
+    n_tasks, n_fail, als = collect_results(d)
     done = any("ALL DONE" in tail_text(p) for p in glob.glob(os.path.join(d, "log", "*.log")))
-    if is_running(name):
-        status = "运行中"
-    elif n_tasks and done:
+    dry = env_kv.get("DRY_RUN", "") == "1" or (
+        not n_tasks and not glob.glob(os.path.join(d, "log", "*")))
+
+    # 状态优先级：空跑 > 已完成 > 运行中 > 部分完成 > 无结果
+    if dry:
+        status = "空跑"
+    elif done and n_tasks:
         status = "完成" if not n_fail else f"完成（失败 {n_fail}）"
+    elif done:
+        status = "完成（无汇总）"
+    elif script_running(kv.get("SCRIPT", ""), name):
+        status = "运行中"
     elif n_tasks:
         status = f"部分完成（{n_tasks}）"
     else:
         status = "无结果"
 
     al = f"{min(als):.2f}~{max(als):.2f}（均值 {sum(als)/len(als):.2f}）" if als else "-"
-    rows.append((rid, ts, name, host, commit, n_tasks or "-", status, al))
+    rows.append((ts or base, f"{kind}/{rid}", ts_h, name, host, commit,
+                 n_tasks or "-", status, al))
+
+rows.sort(key=lambda r: r[0], reverse=True)      # 按时间倒序（新的在上）
 
 out = os.path.join(root, "INDEX.md")
 lines = [
@@ -94,12 +145,13 @@ lines = [
     "",
     "> 由 `scripts/tmp/run-index-20261208.sh` 生成，勿手改；重新运行即可刷新。",
     f"> 根目录：`{root}`（commit 带 `*` 表示当时工作区有未提交改动）",
+    "> 编号按 exp / tmp / misc 各自计数，所以必须带 kind 看；状态以日志里的 `ALL DONE` 为准。",
     "",
     "| run | 时间 | 脚本 | 主机 | commit | 任务 | 状态 | AL |",
     "|---|---|---|---|---|---:|---|---|",
 ]
 for r in rows:
-    lines.append("| " + " | ".join(str(x) for x in r) + " |")
+    lines.append("| " + " | ".join(str(x) for x in r[1:]) + " |")
 lines += ["", f"共 {len(rows)} 个 run。", ""]
 
 text = "\n".join(lines)
