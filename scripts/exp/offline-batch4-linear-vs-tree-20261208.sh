@@ -295,7 +295,7 @@ def agg(draft, mode, ds):
     for i in range(plen):
         vs = nums([r["pos"][i] for r in rs if len(r["pos"]) > i])
         pos.append(f"{sum(vs) / len(vs):.3f}" if vs else "-")
-    return {
+    a = {
         "al": mean([r["AL"] for r in rs]), "thr": mean([r["thr"] for r in rs]),
         "ttft": mean([r["ttft"] for r in rs]), "tpot": mean([r["tpot"] for r in rs]),
         "e2e": mean([r["e2e"] for r in rs]),
@@ -303,6 +303,14 @@ def agg(draft, mode, ds):
         "thr_spread": (max(thrs) - min(thrs)) if len(thrs) > 1 else None,
         "pos": pos, "n": rs[0]["n"], "limit": rs[0]["limit"], "reps": len(rs),
     }
+    # 推导量（零额外采集）：
+    #   ms/token(实测) = 1000 / 输出吞吐          —— 旧文档 ms/token 是「阶段合计/Mean AL」，这里用实测更干净
+    #   ms/step(等效)  = ms/token × AL            —— 与旧文档 ms/token = ms/step/AL 同一恒等式，跨 batch 语义一致
+    #   等效并发       = TPOT_p50(ms) × 吞吐/1000 —— Little's law；稳态应 ≈ MAX_NUM_SEQS（prefill 主导时天然偏小）
+    a["mspt"] = (1000.0 / a["thr"]) if a["thr"] else None
+    a["msps"] = (a["mspt"] * a["al"]) if (a["mspt"] is not None and a["al"] is not None) else None
+    a["sat"] = (a["tpot"] * a["thr"] / 1000.0) if (a["tpot"] is not None and a["thr"]) else None
+    return a
 
 
 def f3(v):
@@ -315,15 +323,23 @@ def f1(v):
 
 # ---- summary.csv（逐 repeat 原始行）----
 cols = ["draft", "mode", "dataset", "limit", "n_actual", "repeat", "status", "AL",
-        "throughput_tok_s", "ttft_p50_ms", "tpot_p50_ms", "e2e_p50_ms"] + [f"pos{i}" for i in range(max_pos)]
+        "throughput_tok_s", "ms_per_token", "ms_per_step_equiv", "ttft_p50_ms", "tpot_p50_ms",
+        "e2e_p50_ms", "sat_concurrency"] + [f"pos{i}" for i in range(max_pos)]
 with open(os.path.join(out_dir, "summary.csv"), "w", newline="", encoding="utf-8") as f:
     w = csv.DictWriter(f, fieldnames=cols)
     w.writeheader()
     for r in recs:
+        thr_v = float(r["thr"]) if r["thr"] not in ("-", "") else None
+        al_v = float(r["AL"]) if r["AL"] not in ("-", "") else None
+        tpot_v = float(r["tpot"]) if r["tpot"] not in ("-", "") else None
+        mspt_v = (1000.0 / thr_v) if thr_v else None
         row = {"draft": r["draft"], "mode": r["mode"], "dataset": r["dataset"], "limit": r["limit"],
                "n_actual": r["n"], "repeat": r["rpt"], "status": r["status"], "AL": r["AL"],
-               "throughput_tok_s": r["thr"], "ttft_p50_ms": r["ttft"],
-               "tpot_p50_ms": r["tpot"], "e2e_p50_ms": r["e2e"]}
+               "throughput_tok_s": r["thr"],
+               "ms_per_token": f"{mspt_v:.3f}" if mspt_v is not None else "",
+               "ms_per_step_equiv": f"{mspt_v * al_v:.3f}" if (mspt_v is not None and al_v is not None) else "",
+               "ttft_p50_ms": r["ttft"], "tpot_p50_ms": r["tpot"], "e2e_p50_ms": r["e2e"],
+               "sat_concurrency": f"{tpot_v * thr_v / 1000.0:.3f}" if (tpot_v is not None and thr_v) else ""}
         for i in range(max_pos):
             row[f"pos{i}"] = r["pos"][i] if i < len(r["pos"]) else ""
         w.writerow(row)
@@ -351,23 +367,34 @@ L.append("")
 
 L.append("## 一、汇总表")
 L.append("")
-L.append("| 模式 | **Mean AL** | Mean 输出吞吐 (tok/s) | Mean TPOT p50 (ms) | Mean TTFT p50 (ms) | Mean E2E p50 (ms) | "
+L.append("| 模式 | **Mean AL** | Mean 输出吞吐 (tok/s) | **Mean ms/token** | **Mean ms/step(等效)** | Mean TPOT p50 (ms) | Mean TTFT p50 (ms) | Mean E2E p50 (ms) | Mean 等效并发 | "
          + " | ".join(datasets) + " |")
-L.append("|---|---:|---:|---:|---:|---:|" + "---:|" * len(datasets))
+L.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|" + "---:|" * len(datasets))
 for d in drafts:
     for m in modes:
-        cells, als, thrs, tpots, ttfts, e2es = [], [], [], [], [], []
+        cells = []
+        keys = ("al", "thr", "mspt", "msps", "tpot", "ttft", "e2e", "sat")
+        acc = {k: [] for k in keys}
         for ds in datasets:
             a = agg(d, m, ds)
             cells.append(f3(a["al"]) if a else "-")
             if a:
-                als.append(a["al"]); thrs.append(a["thr"]); tpots.append(a["tpot"])
-                ttfts.append(a["ttft"]); e2es.append(a["e2e"])
-        L.append(f"| {d} / {mode_label(m)} | **{f3(mean(als))}** | {f1(mean(thrs))} | {f1(mean(tpots))} | "
-                 f"{f1(mean(ttfts))} | {f1(mean(e2es))} | " + " | ".join(cells) + " |")
+                for k in keys:
+                    if a[k] is not None:
+                        acc[k].append(a[k])
+        L.append(f"| {d} / {mode_label(m)} | **{f3(mean(acc['al']))}** | {f1(mean(acc['thr']))} | "
+                 f"{f3(mean(acc['mspt']))} | {f3(mean(acc['msps']))} | {f1(mean(acc['tpot']))} | "
+                 f"{f1(mean(acc['ttft']))} | {f1(mean(acc['e2e']))} | {f3(mean(acc['sat']))} | "
+                 + " | ".join(cells) + " |")
 L.append("")
-L.append("> Mean AL = 各数据集 AL 的算术平均（与 magetree-experiment.md 一致）；"
-         "吞吐/延迟列同样是各数据集平均，仅作同 batch 内对比。")
+L.append("> Mean AL = 各数据集 AL 的算术平均（与 magetree-experiment.md 一致）；其余列同样是各数据集平均，仅作同 batch 内对比。")
+L.append(">")
+L.append("> **ms/token(实测)** = 1000 / 输出吞吐；**ms/step(等效)** = ms/token × AL —— 与旧文档 `ms/token = ms/step / AL` "
+         "是同一恒等式，所以这两列与 batch=1 的语义一致、可跨 batch 对比。")
+L.append("> 旧文档第二节的「阶段合计 ms/step」来自 **batch=1 单请求 profiling**，batch>1 时一个引擎 step 含多条请求"
+         "并可能交错 prefill chunk，无法直接沿用；需要真·batch step 时延分布时得开 iteration 详情日志或 profiler。")
+L.append("> **等效并发** = TPOT_p50(ms) × 吞吐 / 1000（Little's law）：稳态应 ≈ " + os.environ.get("MAX_NUM_SEQS", "?")
+         + "；明显偏小说明没跑满（KV 抢占 / 尾批），prefill 主导的长 prompt 数据集天然偏小。")
 L.append("")
 
 L.append("## 二、接受率表（每位置接受率）")
@@ -391,8 +418,10 @@ L.append("| 模式 | 指标 | " + " | ".join(datasets) + " |")
 L.append("|---|---|" + "---:|" * len(datasets))
 for d in drafts:
     for m in modes:
-        for name, key, fmt in (("输出吞吐 tok/s", "thr", f1), ("TPOT p50 ms", "tpot", f1),
-                               ("TTFT p50 ms", "ttft", f1), ("E2E p50 ms", "e2e", f1)):
+        for name, key, fmt in (("输出吞吐 tok/s", "thr", f1), ("ms/token(实测)", "mspt", f3),
+                               ("ms/step(等效)", "msps", f3), ("TPOT p50 ms", "tpot", f1),
+                               ("TTFT p50 ms", "ttft", f1), ("E2E p50 ms", "e2e", f1),
+                               ("等效并发", "sat", f3)):
             cells = []
             for ds in datasets:
                 a = agg(d, m, ds)
