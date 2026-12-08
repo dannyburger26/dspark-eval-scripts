@@ -1,0 +1,20 @@
+# 串行队列：2026-12-08 夜间批次
+#
+# 用法（必须在仓库根目录执行，命令里是相对路径）：
+#   cd /hpfs/yfb/dspark-eval-scripts && git pull
+#   DRY_RUN=1 bash scripts/tmp/run-queue-20261208.sh scripts/tmp/queue-1208.txt
+#   nohup bash scripts/tmp/run-queue-20261208.sh scripts/tmp/queue-1208.txt \
+#     > /hpfs/yfb/logs/queue-$(date +%Y%m%d_%H%M%S).log 2>&1 &
+#
+# 每行一条**前台**命令（不要加 bg —— 队列自己负责串行，加 bg 会并行抢卡）。
+# 续跑某一条时要带 RUN_ID=<原编号>，否则会新建 run 目录全部重跑。
+
+# 1) 离线 batch=4：线性 vs 树投机（TP=4、batch=4、prefix cache 开、legacy 确定性、128k）
+#    ⚠️ 与任务 2/3 口径完全不同（batch>1 非 bit 级可复现），结果不能和串行表混比。
+TENSOR_PARALLEL_SIZE=4 MAX_NUM_SEQS=4 MAX_MODEL_LEN=131072 ENABLE_PREFIX_CACHING=1 DETERMINISM=legacy bash scripts/exp/offline-batch4-linear-vs-tree-20261208.sh
+
+# 2) mlperf_agentic_inference_sample 300 条 × 3 草稿，只 think 开（12 任务，~8.5h）
+DSH_ENV=env/server1.env MLPERF300_DIR=/hpfs/huawei-2607/shangxt/data/datasets/mlperf_agentic/mlperf_agentic_inference_sample/mlperf_agentic_sample D35W_1207='/hpfs/huawei-2607/shangxt/Telecom-29B/open_perfect_35w_no_thinking_full_vocab_1207_24_64k_rollout_swa_4k_80w_32_48/checkpoints/0' ONLY_THINK=true bash scripts/exp/online_mlperf300_3drafts.sh
+
+# 3) 同上，只 think 关（12 任务，~8.5h）
+DSH_ENV=env/server1.env MLPERF300_DIR=/hpfs/huawei-2607/shangxt/data/datasets/mlperf_agentic/mlperf_agentic_inference_sample/mlperf_agentic_sample D35W_1207='/hpfs/huawei-2607/shangxt/Telecom-29B/open_perfect_35w_no_thinking_full_vocab_1207_24_64k_rollout_swa_4k_80w_32_48/checkpoints/0' ONLY_THINK=false bash scripts/exp/online_mlperf300_3drafts.sh
