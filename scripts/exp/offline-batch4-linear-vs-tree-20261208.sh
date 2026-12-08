@@ -208,18 +208,27 @@ for entry in "${DRAFT_ARR[@]}"; do
         ttft50=$(sed -n 's/.*TTFT p50=\([0-9.]*\)ms.*/\1/p' <<<"$lat" | head -1 || true)
         tpot50=$(sed -n 's/.*TPOT p50=\([0-9.]*\)ms.*/\1/p' <<<"$lat" | head -1 || true)
         e2e50=$(sed -n 's/.*E2E p50=\([0-9.]*\)ms.*/\1/p' <<<"$lat" | head -1 || true)
+        # 延迟来源：per_request（RequestOutput.metrics）/ histogram（get_metrics 直方图）/ aggregate（聚合推导）
+        lat_src=$(sed -n 's/.*来源=\([a-z_]*\).*/\1/p' <<<"$lat" | head -1 || true)
+        [[ -z "$lat_src" ]] && lat_src="aggregate"
         st="OK"
         if [[ $rc -ne 0 ]]; then st="FAIL"; fi
 
-        # KV 是否真够 MAX_NUM_SEQS 并发（vLLM 启动时会打印 Maximum concurrency）
+        # KV 是否真够 MAX_NUM_SEQS 并发。
+        # vLLM 打印的 "Maximum concurrency for <max_model_len> tokens per request: X.XXx" 是按满长请求算的，
+        # 短 prompt 数据集会被误判 → 改为比对本数据集实际需求（bench 打印的 KV需求）与 GPU KV cache size。
+        kv_size=$(grep -oE 'GPU KV cache size: [0-9,]+ tokens' "$log" | tail -1 | grep -oE '[0-9,]+' | tr -d ',' || true)
+        kv_need=$(sed -n 's/^KV需求: .* = \([0-9]\{1,\}\) tokens.*/\1/p' "$log" | head -1 || true)
         maxc=$(grep -oE 'Maximum concurrency for [^:]*: [0-9.]+x' "$log" | tail -1 | grep -oE '[0-9.]+x$' || true)
-        if [[ -n "$maxc" ]] && awk -v a="${maxc%x}" -v b="$MAX_NUM_SEQS" 'BEGIN{exit !(a+0 < b+0)}'; then
-          echo "   [warn] KV 只够 ${maxc} 并发（< MAX_NUM_SEQS=${MAX_NUM_SEQS}）：长 prompt 会被抢占/排队，实际 batch 达不到 ${MAX_NUM_SEQS}"
+        if [[ -n "$kv_size" && -n "$kv_need" ]] && (( kv_size < kv_need )); then
+          echo "   [warn] KV 不够：GPU KV cache ${kv_size} tokens < batch=${MAX_NUM_SEQS} 的需求 ${kv_need} tokens → 实际 batch 达不到 ${MAX_NUM_SEQS}"
+        elif [[ -n "$maxc" ]]; then
+          echo "   [info] 满长请求(${MAX_MODEL_LEN} token)并发上限 ${maxc}；本数据集 KV 需求 ${kv_need:-?} / 现有 ${kv_size:-?} tokens"
         fi
 
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
           "$dtag" "$mode" "$ds" "$limit" "${n_act:--}" "$rpt" "$st" "${al:--}" "${thr:--}" \
-          "${ttft50:--}" "${tpot50:--}" "${e2e50:--}" "${pos:--}" >> "$ROWS"
+          "${ttft50:--}" "${tpot50:--}" "${e2e50:--}" "$lat_src" "${pos:--}" >> "$ROWS"
         echo ">>> ${dtag}/${mode}/${ds} r${rpt}  status=${st}  n=${n_act:--}/${limit}  AL=${al:--}  thr=${thr:--} tok/s  TPOT_p50=${tpot50:--}ms  TTFT_p50=${ttft50:--}ms"
         sleep "$WAIT_RELEASE"
       done
@@ -240,11 +249,11 @@ for line in open(rows_file, encoding="utf-8"):
     if not line:
         continue
     p = line.split("\t")
-    draft, mode, ds, limit, n_act, rpt, status, al, thr, ttft, tpot, e2e = p[:12]
-    pos = p[12].split() if len(p) > 12 and p[12] != "-" else []
+    draft, mode, ds, limit, n_act, rpt, status, al, thr, ttft, tpot, e2e, lat_src = p[:13]
+    pos = p[13].split() if len(p) > 13 and p[13] != "-" else []
     recs.append({"draft": draft, "mode": mode, "dataset": ds, "limit": limit, "n": n_act,
                  "rpt": rpt, "status": status, "AL": al, "thr": thr,
-                 "ttft": ttft, "tpot": tpot, "e2e": e2e, "pos": pos})
+                 "ttft": ttft, "tpot": tpot, "e2e": e2e, "lat_src": lat_src, "pos": pos})
 
 if not recs:
     raise SystemExit("[err] 没有任何评测结果")
@@ -302,6 +311,7 @@ def agg(draft, mode, ds):
         "al_spread": (max(als) - min(als)) if len(als) > 1 else None,
         "thr_spread": (max(thrs) - min(thrs)) if len(thrs) > 1 else None,
         "pos": pos, "n": rs[0]["n"], "limit": rs[0]["limit"], "reps": len(rs),
+        "lat_src": rs[0]["lat_src"],
     }
     # 推导量（零额外采集）：
     #   ms/token(实测) = 1000 / 输出吞吐          —— 旧文档 ms/token 是「阶段合计/Mean AL」，这里用实测更干净
@@ -324,7 +334,7 @@ def f1(v):
 # ---- summary.csv（逐 repeat 原始行）----
 cols = ["draft", "mode", "dataset", "limit", "n_actual", "repeat", "status", "AL",
         "throughput_tok_s", "ms_per_token", "ms_per_step_equiv", "ttft_p50_ms", "tpot_p50_ms",
-        "e2e_p50_ms", "sat_concurrency"] + [f"pos{i}" for i in range(max_pos)]
+        "e2e_p50_ms", "sat_concurrency", "latency_source"] + [f"pos{i}" for i in range(max_pos)]
 with open(os.path.join(out_dir, "summary.csv"), "w", newline="", encoding="utf-8") as f:
     w = csv.DictWriter(f, fieldnames=cols)
     w.writeheader()
@@ -339,7 +349,8 @@ with open(os.path.join(out_dir, "summary.csv"), "w", newline="", encoding="utf-8
                "ms_per_token": f"{mspt_v:.3f}" if mspt_v is not None else "",
                "ms_per_step_equiv": f"{mspt_v * al_v:.3f}" if (mspt_v is not None and al_v is not None) else "",
                "ttft_p50_ms": r["ttft"], "tpot_p50_ms": r["tpot"], "e2e_p50_ms": r["e2e"],
-               "sat_concurrency": f"{tpot_v * thr_v / 1000.0:.3f}" if (tpot_v is not None and thr_v) else ""}
+               "sat_concurrency": f"{tpot_v * thr_v / 1000.0:.3f}" if (tpot_v is not None and thr_v) else "",
+               "latency_source": r["lat_src"]}
         for i in range(max_pos):
             row[f"pos{i}"] = r["pos"][i] if i < len(r["pos"]) else ""
         w.writerow(row)
@@ -429,6 +440,20 @@ for d in drafts:
             L.append(f"| {d} / {mode_label(m)} | {name} | " + " | ".join(cells) + " |")
 L.append("")
 
+L.append("### 延迟来源")
+L.append("")
+L.append("| 模式 | 数据集 | 来源 |")
+L.append("|---|---|---|")
+for d in drafts:
+    for m in modes:
+        for ds in datasets:
+            a = agg(d, m, ds)
+            if a:
+                L.append(f"| {d} / {mode_label(m)} | {ds} | {a['lat_src']} |")
+L.append("")
+L.append("> `per_request` = RequestOutput.metrics（逐请求，最准）；`histogram` = get_metrics() 的延迟直方图"
+         "（已尽量减掉 warmup/precheck）；`aggregate` = 仅有聚合推导（ms/token 与等效 TPOT）。")
+L.append("")
 L.append("## 四、题数（请求上限 vs 实际）")
 L.append("")
 L.append("| 数据集 | limit | 实际 |")

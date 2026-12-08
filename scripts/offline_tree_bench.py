@@ -420,32 +420,70 @@ def _percentile(vals: list[float], q: float) -> float | None:
     return s[lo] + (s[hi] - s[lo]) * (pos - lo)
 
 
-def _latency_stats(outputs) -> dict | None:
-    """从 RequestOutput.metrics 汇总单请求延迟（秒）。
+# ---- 单请求延迟：多来源 + 自诊断 ----
+# 来源优先级：① RequestOutput.metrics（逐请求，最准）② llm.get_metrics() 的延迟直方图
+#            ③ 聚合推导（ms/token 与等效 TPOT，永远可得）
+# LATENCY_DEBUG=1 会打印 metrics 的真实类型/字段名与直方图结构，用来适配不同 vllm 版本。
+_LAT_DEBUG = os.environ.get("LATENCY_DEBUG", "0") == "1"
+_LAT_FIELDS = {
+    "arrival": ("arrival_time",),
+    "first": ("first_token_time",),
+    "last": ("last_token_time", "finished_time"),
+    "ntok": ("num_generation_tokens",),
+}
+_HIST_PATTERNS = {
+    "ttft": ("time_to_first_token",),
+    "tpot": ("time_per_output_token",),
+    "e2e": ("e2e_request_latency",),
+}
 
-    TTFT = first_token_time - arrival_time
-      · 一次性提交全部 prompt（BATCH_SUBMIT=0）时 arrival_time 都一样 → TTFT 含排队等待；
-      · BATCH_SUBMIT=1 时每批只提交 batch 条 → TTFT 基本不含排队。
+
+def _mfield(m, names):
+    """从 metrics（对象或 dict）取字段，兼容不同 vllm 版本的字段名。"""
+    for n in names:
+        v = m.get(n) if isinstance(m, dict) else getattr(m, n, None)
+        if v is not None:
+            return v
+    return None
+
+
+def _latency_stats(outputs) -> dict | None:
+    """从 RequestOutput.metrics 汇总单请求延迟（秒）；拿不到返回 None。
+
+    TTFT = first_token_time - arrival_time（BATCH_SUBMIT=0 时含排队等待）
     TPOT = (last_token_time - first_token_time) / (num_generation_tokens - 1)
     E2E  = last_token_time - arrival_time
     """
     ttft: list[float] = []
     tpot: list[float] = []
     e2e: list[float] = []
+    debug_done = False
+    n_with_metrics = 0
     for o in outputs:
         m = getattr(o, "metrics", None)
         if m is None:
             continue
-        arrival = getattr(m, "arrival_time", None)
-        first = getattr(m, "first_token_time", None)
-        last = getattr(m, "last_token_time", None)
-        ntok = getattr(m, "num_generation_tokens", None)
+        n_with_metrics += 1
+        vals = {k: _mfield(m, names) for k, names in _LAT_FIELDS.items()}
+        if _LAT_DEBUG and not debug_done:
+            debug_done = True
+            if isinstance(m, dict):
+                fields = list(m.keys())
+            elif hasattr(m, "__dict__"):
+                fields = list(vars(m).keys())
+            else:
+                fields = [k for k in dir(m) if not k.startswith("_")]
+            print(f"[lat-debug] metrics type={type(m).__name__} fields={fields} "
+                  f"取到={ {k: (v is not None) for k, v in vals.items()} }", flush=True)
+        arrival, first, last, ntok = vals["arrival"], vals["first"], vals["last"], vals["ntok"]
         if arrival is None or first is None or last is None:
             continue
         ttft.append(first - arrival)
         e2e.append(last - arrival)
         if ntok and ntok > 1 and last >= first:
             tpot.append((last - first) / (ntok - 1))
+    if _LAT_DEBUG:
+        print(f"[lat-debug] outputs={len(outputs)} 带 metrics={n_with_metrics} 有效延迟={len(ttft)}", flush=True)
     if not ttft:
         return None
     return {"n": len(ttft), "ttft": ttft, "tpot": tpot, "e2e": e2e}
@@ -457,17 +495,100 @@ def _latency_summary_ms(vals: list[float]) -> dict | None:
     return {f"p{q}": round(_percentile(vals, q / 100) * 1000, 2) for q in (50, 90, 99)}
 
 
-def _print_latency(stats: dict | None) -> None:
-    if not stats:
-        print("延迟: (RequestOutput.metrics 不可用，跳过)")
-        return
+def _hist_raw(metrics, patterns):
+    """从 get_metrics() 找延迟直方图，返回 (name, kind, data)；kind ∈ {values, buckets}。"""
+    for m in metrics or []:
+        name = getattr(m, "name", "") or ""
+        if not any(pat in name for pat in patterns):
+            continue
+        for attr in ("values", "_values", "observations", "samples"):
+            v = getattr(m, attr, None)
+            if isinstance(v, (list, tuple)) and v and all(isinstance(x, (int, float)) for x in v):
+                return name, "values", [float(x) for x in v]
+        b = getattr(m, "buckets", None)
+        if isinstance(b, (list, tuple)) and b and isinstance(b[0], (tuple, list)) and len(b[0]) >= 2:
+            return name, "buckets", [(float(le), float(c)) for le, c in b]
+        return name, "unknown", [a for a in dir(m) if not a.startswith("_")][:12]
+    return None
 
-    def fmt(vals: list[float]) -> str:
+
+def _hist_snapshot(metrics) -> dict:
+    """正式跑之前先存一份直方图快照，用来把 warmup/precheck 的样本减掉。"""
+    return {k: _hist_raw(metrics, pat) for k, pat in _HIST_PATTERNS.items()}
+
+
+def _pct_from_buckets(buckets, qs=(50, 90, 99)):
+    total = buckets[-1][1]
+    if not total:
+        return None, 0
+    out = {}
+    for q in qs:
+        target = q / 100 * total
+        prev_le, prev_c = 0.0, 0.0
+        for le, c in buckets:
+            if c >= target:
+                span = c - prev_c
+                out[f"p{q}"] = prev_le + (le - prev_le) * ((target - prev_c) / span if span else 0.0)
+                break
+            prev_le, prev_c = le, c
+        else:
+            out[f"p{q}"] = buckets[-1][0]
+    return out, int(total)
+
+
+def _latency_from_metrics(before: dict, after_metrics) -> dict | None:
+    """用 get_metrics() 的直方图算分位数（秒）；能减掉 warmup/precheck 就减。"""
+    got = {}
+    for key, pat in _HIST_PATTERNS.items():
+        raw = _hist_raw(after_metrics, pat)
+        if raw is None:
+            got[key] = (None, 0, "无匹配指标")
+            continue
+        name, kind, data = raw
+        if kind == "values":
+            got[key] = ({f"p{q}": _percentile(data, q / 100) for q in (50, 90, 99)}, len(data),
+                        f"{name}.values(含 warmup/precheck)")
+        elif kind == "buckets":
+            b = before.get(key)
+            if b and b[1] == "buckets" and len(b[2]) == len(data):
+                delta = [(le, max(0.0, c - bc)) for (le, c), (_, bc) in zip(data, b[2])]
+                pct, n = _pct_from_buckets(delta)
+                got[key] = (pct, n, f"{name}.buckets(已减 warmup/precheck)")
+            else:
+                pct, n = _pct_from_buckets(data)
+                got[key] = (pct, n, f"{name}.buckets(含 warmup/precheck)")
+        else:
+            got[key] = (None, 0, f"{name}(未知结构: {data})")
+    if not any(v[0] for v in got.values()):
+        if _LAT_DEBUG:
+            names = [getattr(m, "name", "?") for m in (after_metrics or [])]
+            print(f"[lat-debug] get_metrics() 无可用延迟直方图；指标名={names[:40]}", flush=True)
+        return None
+    return got
+
+
+def _print_latency(stats: dict | None, hist: dict | None, ms_per_token: float, batch: int) -> str:
+    """打印延迟行，返回来源标识（per_request / histogram / aggregate）。"""
+    def fmt(vals):
         if not vals:
             return "n/a"
         return " ".join(f"p{q}={_percentile(vals, q / 100) * 1000:.1f}ms" for q in (50, 90, 99))
 
-    print(f"延迟: TTFT {fmt(stats['ttft'])} | TPOT {fmt(stats['tpot'])} | E2E {fmt(stats['e2e'])}  (n={stats['n']})")
+    if stats:
+        print(f"延迟: TTFT {fmt(stats['ttft'])} | TPOT {fmt(stats['tpot'])} | E2E {fmt(stats['e2e'])}  "
+              f"(n={stats['n']}, 来源=RequestOutput.metrics)")
+        return "per_request"
+    if hist:
+        parts = []
+        for k, label in (("ttft", "TTFT"), ("tpot", "TPOT"), ("e2e", "E2E")):
+            pct, _n, _src = hist[k]
+            parts.append(f"{label} " + (" ".join(f"p{q}={pct[f'p{q}'] * 1000:.1f}ms" for q in (50, 90, 99)) if pct else "n/a"))
+        srcs = ",".join(sorted({hist[k][2] for k in hist if hist[k][0]}))
+        print("延迟: " + " | ".join(parts) + f"  (来源=get_metrics 直方图: {srcs})")
+        return "histogram"
+    print(f"延迟: (单请求 metrics 与直方图均不可用) 聚合推导: ms/token={ms_per_token:.3f}ms  "
+          f"等效TPOT(假设跑满 batch={batch})={ms_per_token * batch:.2f}ms")
+    return "aggregate"
 
 
 def _run_bench(llm) -> int:
@@ -491,6 +612,17 @@ def _run_bench(llm) -> int:
         prompts.append(p)
 
     print(f"数据集: {DATASET_PATH} ({len(prompts)} 题)")
+    # KV 需求：batch × (最长输入 + max_tokens)，用来和日志里的 GPU KV cache size 对比
+    try:
+        enc = tokenizer(prompts, add_special_tokens=False)
+        max_in = max(len(ids) for ids in enc["input_ids"])
+    except Exception as _e:
+        max_in = -1
+        if _LAT_DEBUG:
+            print(f"[lat-debug] 统计最长输入失败: {_e!r}")
+    kv_need = MAX_NUM_SEQS * (max_in + MAX_TOKENS) if max_in >= 0 else -1
+    print(f"最长输入: {max_in} tokens")
+    print(f"KV需求: batch={MAX_NUM_SEQS} × (最长输入 {max_in} + max_tokens {MAX_TOKENS}) = {kv_need} tokens")
 
     sampling = SamplingParams(
         output_kind=RequestOutputKind.FINAL_ONLY,
@@ -533,6 +665,7 @@ def _run_bench(llm) -> int:
         # 更新 baseline 为 warmup+precheck 之后的累计（正式跑要减掉它）
         baseline = collect_spec_counts(llm.get_metrics(), NUM_SPEC)
 
+    hist_before = _hist_snapshot(llm.get_metrics())
     t0 = time.perf_counter()
     if BATCH_SUBMIT and MAX_NUM_SEQS > 1:
         # 每批 MAX_NUM_SEQS 条提交：等价于在线「客户端并发 = batch」→ 延迟不含排队、跨批不交错
@@ -559,8 +692,10 @@ def _run_bench(llm) -> int:
     print("\n========== 结果 ==========")
     print(f"batch: max_num_seqs={MAX_NUM_SEQS} batch_submit={int(BATCH_SUBMIT)} max_num_batched_tokens={MAX_NUM_BATCHED_TOKENS}")
     print(f"输出吞吐: {out_tokens / wall:.1f} tok/s  (wall {wall:.1f}s)")
+    ms_per_token = (1000.0 * wall / out_tokens) if out_tokens else float("nan")
     lat = _latency_stats(outputs)
-    _print_latency(lat)
+    hist = None if lat else _latency_from_metrics(hist_before, llm.get_metrics())
+    lat_src = _print_latency(lat, hist, ms_per_token, MAX_NUM_SEQS)
     if spec:
         print(f"AL: {spec['acceptance_length']:.3f}")
         print(f"per-position: " + " ".join(f"p{i+1}={r:.3f}" for i, r in enumerate(spec['per_pos'][:15])))
@@ -579,11 +714,20 @@ def _run_bench(llm) -> int:
             "n": len(outputs),
             "output_throughput": out_tokens / wall,
             "spec": spec,
+            "latency_source": lat_src,
+            "ms_per_token": ms_per_token,
             "latency": (None if not lat else {
                 "n": lat["n"],
                 "ttft_ms": _latency_summary_ms(lat["ttft"]),
                 "tpot_ms": _latency_summary_ms(lat["tpot"]),
                 "e2e_ms": _latency_summary_ms(lat["e2e"]),
+            }),
+            "latency_hist_ms": (None if not hist else {
+                k: (None if not hist[k][0] else {
+                    **{f"p{q}_ms": round(hist[k][0][f"p{q}"] * 1000, 2) for q in (50, 90, 99)},
+                    "n": hist[k][1], "src": hist[k][2],
+                })
+                for k in ("ttft", "tpot", "e2e")
             }),
         }, f, ensure_ascii=False, indent=2)
     print(f"\n结果已存: {out_json}")
