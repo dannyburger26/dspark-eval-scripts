@@ -24,7 +24,10 @@ core_bg online_35w_1207_mlperf_telechat "$@"
 
 MLPERF_DIR="${MLPERF_DIR:-/path/to/datasets/mlperf_agentic_sample}"
 TELECHAT_DIR="${TELECHAT_DIR:-/path/to/datasets}"
-DATASET_DIR="${DATASET_DIR:-$MLPERF_DIR}"     # 仅用于预热；任务行自带目录
+# 只用于预热（任务行都带第 6 列目录）。必须强制指向 mlperf 目录：env 里已设的
+# DATASET_DIR 指向 agent_telechat 那套，不覆盖的话预热会去找不存在的
+# $DATASET_DIR/mlperf_0_32k_100.jsonl。
+DATASET_DIR="$MLPERF_DIR"
 
 # AL 权威口径：单请求串行 + prefix cache 关（core 默认已关）。
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-1}"
