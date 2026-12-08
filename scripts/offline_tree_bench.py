@@ -667,11 +667,20 @@ def _run_bench(llm) -> int:
 
     hist_before = _hist_snapshot(llm.get_metrics())
     t0 = time.perf_counter()
+    wave_e2e_ms: list[float] = []      # BATCH_SUBMIT=1 时逐批墙钟（ms）
+    wave_mspt: list[float] = []        # 逐批 ms/token
     if BATCH_SUBMIT and MAX_NUM_SEQS > 1:
         # 每批 MAX_NUM_SEQS 条提交：等价于在线「客户端并发 = batch」→ 延迟不含排队、跨批不交错
         outputs = []
         for i in range(0, len(prompts), MAX_NUM_SEQS):
-            outputs.extend(llm.generate(prompts[i:i + MAX_NUM_SEQS], sampling))
+            w0 = time.perf_counter()
+            outs = llm.generate(prompts[i:i + MAX_NUM_SEQS], sampling)
+            w1 = time.perf_counter()
+            outputs.extend(outs)
+            ntok = sum(len(o.outputs[0].token_ids) for o in outs if o.outputs)
+            wave_e2e_ms.append((w1 - w0) * 1000)
+            if ntok:
+                wave_mspt.append((w1 - w0) * 1000 / ntok)
     else:
         # 一次性提交全部：队列常满 → 饱和 batch=MAX_NUM_SEQS（测吞吐用这个）
         outputs = llm.generate(prompts, sampling)
@@ -696,6 +705,12 @@ def _run_bench(llm) -> int:
     lat = _latency_stats(outputs)
     hist = None if lat else _latency_from_metrics(hist_before, llm.get_metrics())
     lat_src = _print_latency(lat, hist, ms_per_token, MAX_NUM_SEQS)
+    if wave_e2e_ms:
+        # 批级时延：只依赖我们自己的计时，不依赖 vLLM 内部 metrics，batch=N 时最干净的口径
+        e50, e90 = _percentile(wave_e2e_ms, 0.5), _percentile(wave_e2e_ms, 0.9)
+        m50 = _percentile(wave_mspt, 0.5) if wave_mspt else None
+        print(f"批时延: 每批E2E p50={e50:.1f}ms p90={e90:.1f}ms | 每批ms/token p50="
+              f"{(m50 if m50 is not None else float('nan')):.3f}ms  (批数={len(wave_e2e_ms)}, batch={MAX_NUM_SEQS})")
     if spec:
         print(f"AL: {spec['acceptance_length']:.3f}")
         print(f"per-position: " + " ".join(f"p{i+1}={r:.3f}" for i, r in enumerate(spec['per_pos'][:15])))
@@ -715,6 +730,12 @@ def _run_bench(llm) -> int:
             "output_throughput": out_tokens / wall,
             "spec": spec,
             "latency_source": lat_src,
+            "wave_latency": (None if not wave_e2e_ms else {
+                "waves": len(wave_e2e_ms),
+                "e2e_ms": {"p50": round(_percentile(wave_e2e_ms, 0.5), 2),
+                           "p90": round(_percentile(wave_e2e_ms, 0.9), 2)},
+                "ms_per_token_p50": (round(_percentile(wave_mspt, 0.5), 4) if wave_mspt else None),
+            }),
             "ms_per_token": ms_per_token,
             "latency": (None if not lat else {
                 "n": lat["n"],
