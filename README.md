@@ -24,7 +24,8 @@ scripts/
 │   ├── online_285b.sh
 │   ├── online_285b_opensource.sh
 │   ├── online_35w_decay12_enzh.sh
-│   └── offline-linear-vs-tree-20261204.sh   # 统一口径基线：线性 vs 树(best_first) × 9 开源数据集
+│   ├── offline-linear-vs-tree-20261204.sh   # 统一口径基线(batch=1)：线性 vs 树(best_first) × 9 开源数据集
+│   └── offline-batch4-linear-vs-tree-20261208.sh  # 同基线但 batch=4（饱和批处理）：dspark vs MageTree，含吞吐/TTFT·TPOT·E2E
 └── tmp/                     # 实验/诊断（一次性验证与历史口径复现，见 tmp/README.md）
     ├── dump_token_seq.py    #   dump input/output token 与文本，定位分叉点
     ├── compare_chat_template.py
@@ -80,6 +81,17 @@ MAX_NUM_SEQS=4 bash scripts/exp/offline_35w_rollout_enzh.sh bg
 
 # batch=4 且每批提交：拿无排队的单请求延迟
 MAX_NUM_SEQS=4 BATCH_SUBMIT=1 bash scripts/exp/offline_35w_rollout_enzh.sh bg
+```
+
+batch=4 的完整对照（dspark 线性 vs MageTree，9 个开源数据集，产出与
+`data-summary/magetree-experiment.md` 同结构的 report.md）：
+
+```bash
+bash scripts/exp/offline-batch4-linear-vs-tree-20261208.sh bg
+# 复刻旧文档三行（线性 / beam / best_first）
+MODES="linear tree:best_first tree:beam" bash scripts/exp/offline-batch4-linear-vs-tree-20261208.sh bg
+# batch>1 非 bit 级，重复 3 遍看离散度
+REPEAT=3 bash scripts/exp/offline-batch4-linear-vs-tree-20261208.sh bg
 ```
 
 bench 现在还会打印单请求延迟（从 `RequestOutput.metrics` 汇总）：
