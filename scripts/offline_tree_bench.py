@@ -106,6 +106,20 @@ RESULTS_DIR = os.environ.get("RESULTS_DIR", "./offline_results")
 # 是「同实例第二遍漂移」的主要来源，评测口径上统一关掉。
 ENABLE_PREFIX_CACHING = os.environ.get("ENABLE_PREFIX_CACHING", "0") == "1"
 
+# ---- batch（并发）口径 ----
+# MAX_NUM_SEQS = 调度器同时在跑的请求数上限，也就是 batch 大小。
+#   1（默认）= 单请求串行，bit 级可复现，是 AL 的权威口径；
+#   >1       = 饱和连续批处理（离线一次性提交全部 prompt，队列常满），
+#              AL 会低于 batch=1、且不再 bit 级可复现 → 属新口径，不能与 batch=1 的数混比。
+MAX_NUM_SEQS = int(os.environ.get("MAX_NUM_SEQS", "1"))
+MAX_NUM_BATCHED_TOKENS = int(os.environ.get("MAX_NUM_BATCHED_TOKENS", "8192"))
+# BATCH_SUBMIT=1：每批 MAX_NUM_SEQS 条提交、跑完再提交下一批（等价于在线「客户端并发 = batch」）。
+#   好处：单请求延迟不含排队、跨批 prefill 不交错（更接近"纯 batch=N"）；代价：批间有空转，吞吐偏低。
+#   0（默认）= 一次性提交全部 prompt（饱和吞吐）。
+BATCH_SUBMIT = os.environ.get("BATCH_SUBMIT", "0") == "1"
+# 显式覆盖 cudagraph 捕获尺寸，如 "7,8,12,13,15,16,32,64"；留空=按 SPEC_MODE 自动推导。
+CUDAGRAPH_SIZES_OVERRIDE = os.environ.get("CUDAGRAPH_SIZES_OVERRIDE", "").strip()
+
 # 两个独立功能（参考 scripts/bench.sh 的 bench / profile 分离）：
 #   MODE=bench    默认：跑 AL + 正确率（不 profile）
 #   MODE=profile  单独：warmup 后 profile 单请求（固定 prompt + max_tokens），拿 kernel_details.csv
@@ -118,13 +132,29 @@ PROFILE_PROMPT = os.environ.get(
 )
 PROFILE_MAX_TOKENS = int(os.environ.get("PROFILE_MAX_TOKENS", "256"))  # ~47 decode 步，阶段 median 够稳
 
-# cudagraph sizes：tree 用大列表，linear 用小列表（对应 start_treedspark.sh）
-if SPEC_MODE == "linear":
-    # draft=num_spec, verify=1+num_spec；后缀 12/13/15/16 覆盖 prefill capture
-    CUDAGRAPH_SIZES = [NUM_SPEC, NUM_SPEC + 1, 12, 13, 15, 16]
-else:
-    CUDAGRAPH_SIZES = [7, 8, 11, 12, 13, 15, 16, 17, 19, 21, 23, 25, 27, 29, 31, 33,
-                       66, 99, 132, 165, 198, 264, 396, 462, 528]
+def _cudagraph_sizes(spec_mode: str, num_spec: int, budget: int, max_num_seqs: int, override: str) -> list[int]:
+    """cudagraph 捕获尺寸（每步 token 数）：tree 用大列表、linear 用小列表（对应 start_treedspark.sh）。
+
+    max_num_seqs<=1 时原样返回历史列表（保证既有基线口径完全不变）；
+    max_num_seqs>1 时补上 k*(每请求每步 token 数) 的 decode 形状 —— 否则 batch>1 的步子不在
+    捕获列表里会退回 eager（吞吐偏低，AL 不受影响）。override 非空则直接用它。
+    """
+    if override:
+        return sorted({int(x) for x in override.replace(",", " ").split() if x.strip()})
+    if spec_mode == "linear":
+        # draft=num_spec, verify=1+num_spec；后缀 12/13/15/16 覆盖 prefill capture
+        base = [num_spec, num_spec + 1, 12, 13, 15, 16]
+        per_req = num_spec + 1
+    else:
+        base = [7, 8, 11, 12, 13, 15, 16, 17, 19, 21, 23, 25, 27, 29, 31, 33,
+                66, 99, 132, 165, 198, 264, 396, 462, 528]
+        per_req = budget + 1
+    if max_num_seqs <= 1:
+        return list(base)
+    return sorted(set(base) | {k * per_req for k in range(2, max_num_seqs + 1)})
+
+
+CUDAGRAPH_SIZES = _cudagraph_sizes(SPEC_MODE, NUM_SPEC, BUDGET, MAX_NUM_SEQS, CUDAGRAPH_SIZES_OVERRIDE)
 
 _BOXED_SUFFIX = "\nPlease reason step by step, and put your final answer within \\boxed{}."
 
@@ -376,6 +406,70 @@ def _run_profile(llm) -> int:
     return 1
 
 
+def _percentile(vals: list[float], q: float) -> float | None:
+    """线性插值分位数（q ∈ [0,1]）；空列表返回 None。"""
+    if not vals:
+        return None
+    s = sorted(vals)
+    if len(s) == 1:
+        return s[0]
+    pos = q * (len(s) - 1)
+    lo, hi = int(math.floor(pos)), int(math.ceil(pos))
+    if lo == hi:
+        return s[lo]
+    return s[lo] + (s[hi] - s[lo]) * (pos - lo)
+
+
+def _latency_stats(outputs) -> dict | None:
+    """从 RequestOutput.metrics 汇总单请求延迟（秒）。
+
+    TTFT = first_token_time - arrival_time
+      · 一次性提交全部 prompt（BATCH_SUBMIT=0）时 arrival_time 都一样 → TTFT 含排队等待；
+      · BATCH_SUBMIT=1 时每批只提交 batch 条 → TTFT 基本不含排队。
+    TPOT = (last_token_time - first_token_time) / (num_generation_tokens - 1)
+    E2E  = last_token_time - arrival_time
+    """
+    ttft: list[float] = []
+    tpot: list[float] = []
+    e2e: list[float] = []
+    for o in outputs:
+        m = getattr(o, "metrics", None)
+        if m is None:
+            continue
+        arrival = getattr(m, "arrival_time", None)
+        first = getattr(m, "first_token_time", None)
+        last = getattr(m, "last_token_time", None)
+        ntok = getattr(m, "num_generation_tokens", None)
+        if arrival is None or first is None or last is None:
+            continue
+        ttft.append(first - arrival)
+        e2e.append(last - arrival)
+        if ntok and ntok > 1 and last >= first:
+            tpot.append((last - first) / (ntok - 1))
+    if not ttft:
+        return None
+    return {"n": len(ttft), "ttft": ttft, "tpot": tpot, "e2e": e2e}
+
+
+def _latency_summary_ms(vals: list[float]) -> dict | None:
+    if not vals:
+        return None
+    return {f"p{q}": round(_percentile(vals, q / 100) * 1000, 2) for q in (50, 90, 99)}
+
+
+def _print_latency(stats: dict | None) -> None:
+    if not stats:
+        print("延迟: (RequestOutput.metrics 不可用，跳过)")
+        return
+
+    def fmt(vals: list[float]) -> str:
+        if not vals:
+            return "n/a"
+        return " ".join(f"p{q}={_percentile(vals, q / 100) * 1000:.1f}ms" for q in (50, 90, 99))
+
+    print(f"延迟: TTFT {fmt(stats['ttft'])} | TPOT {fmt(stats['tpot'])} | E2E {fmt(stats['e2e'])}  (n={stats['n']})")
+
+
 def _run_bench(llm) -> int:
     """bench 模式：AL + 正确率（不 profile）。"""
     # 数据
@@ -440,7 +534,14 @@ def _run_bench(llm) -> int:
         baseline = collect_spec_counts(llm.get_metrics(), NUM_SPEC)
 
     t0 = time.perf_counter()
-    outputs = llm.generate(prompts, sampling)
+    if BATCH_SUBMIT and MAX_NUM_SEQS > 1:
+        # 每批 MAX_NUM_SEQS 条提交：等价于在线「客户端并发 = batch」→ 延迟不含排队、跨批不交错
+        outputs = []
+        for i in range(0, len(prompts), MAX_NUM_SEQS):
+            outputs.extend(llm.generate(prompts[i:i + MAX_NUM_SEQS], sampling))
+    else:
+        # 一次性提交全部：队列常满 → 饱和 batch=MAX_NUM_SEQS（测吞吐用这个）
+        outputs = llm.generate(prompts, sampling)
     wall = time.perf_counter() - t0
 
     # 吞吐 + 投机指标（减掉 warmup / precheck 的累计 count）
@@ -456,7 +557,10 @@ def _run_bench(llm) -> int:
     spec = compute_spec(spec_counts)
 
     print("\n========== 结果 ==========")
+    print(f"batch: max_num_seqs={MAX_NUM_SEQS} batch_submit={int(BATCH_SUBMIT)} max_num_batched_tokens={MAX_NUM_BATCHED_TOKENS}")
     print(f"输出吞吐: {out_tokens / wall:.1f} tok/s  (wall {wall:.1f}s)")
+    lat = _latency_stats(outputs)
+    _print_latency(lat)
     if spec:
         print(f"AL: {spec['acceptance_length']:.3f}")
         print(f"per-position: " + " ".join(f"p{i+1}={r:.3f}" for i, r in enumerate(spec['per_pos'][:15])))
@@ -466,10 +570,21 @@ def _run_bench(llm) -> int:
     out_json = os.path.join(RESULTS_DIR, f"tree_bench_{stamp}.json")
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump({
-            "config": {"num_spec": NUM_SPEC, "budget": BUDGET, "topk": TOPK},
+            "config": {
+                "num_spec": NUM_SPEC, "budget": BUDGET, "topk": TOPK, "method": METHOD,
+                "max_num_seqs": MAX_NUM_SEQS, "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+                "batch_submit": BATCH_SUBMIT, "prefix_caching": ENABLE_PREFIX_CACHING,
+                "determinism": DETERMINISM,
+            },
             "n": len(outputs),
             "output_throughput": out_tokens / wall,
             "spec": spec,
+            "latency": (None if not lat else {
+                "n": lat["n"],
+                "ttft_ms": _latency_summary_ms(lat["ttft"]),
+                "tpot_ms": _latency_summary_ms(lat["tpot"]),
+                "e2e_ms": _latency_summary_ms(lat["e2e"]),
+            }),
         }, f, ensure_ascii=False, indent=2)
     print(f"\n结果已存: {out_json}")
     return 0
@@ -481,6 +596,8 @@ def main() -> int:
     print(f"spec_mode: {SPEC_MODE} num_spec={NUM_SPEC}" + (f" method={METHOD} budget={BUDGET} topk={TOPK}" if SPEC_MODE == "tree" else " (linear, 无树)"))
     print(f"MODE: {MODE}")
     print(f"determinism: {DETERMINISM}" + ("（仅 HCCL_DETERMINISTIC=strict，历史基线口径）" if DETERMINISM == "legacy" else "（HCCL+LCCL+matmul K shuffle/shift，默认）"))
+    print(f"batch: max_num_seqs={MAX_NUM_SEQS} batch_submit={int(BATCH_SUBMIT)} max_num_batched_tokens={MAX_NUM_BATCHED_TOKENS}")
+    print(f"cudagraph: sizes={CUDAGRAPH_SIZES}")
     # 设备可见性自检（确认 ASCEND_RT_VISIBLE_DEVICES 是否生效）
     import torch
     print(f"[device-check] ASCEND_RT_VISIBLE_DEVICES={os.environ.get('ASCEND_RT_VISIBLE_DEVICES')}  torch.npu.device_count()={torch.npu.device_count()}", flush=True)
@@ -489,9 +606,9 @@ def main() -> int:
         model=MODEL_PATH,
         data_parallel_size=1,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,
-        max_num_seqs=1,
+        max_num_seqs=MAX_NUM_SEQS,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=8192,
+        max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
         gpu_memory_utilization=0.85,
         trust_remote_code=True,
         enable_prefix_caching=ENABLE_PREFIX_CACHING,

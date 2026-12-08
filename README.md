@@ -60,6 +60,42 @@ $RUN_ROOT/                     # 默认 ${WORK_ROOT}/runs
 
 ---
 
+## 离线 batch（并发）：`MAX_NUM_SEQS`
+
+离线 bench（`offline_tree_bench.py`）一次性提交全部 prompt，队列常满，所以 **`MAX_NUM_SEQS` 就是 batch 大小**，不需要额外配客户端并发。
+
+| 变量 | 默认 | 含义 |
+|---|---|---|
+| `MAX_NUM_SEQS` | `1` | 调度器同时在跑的请求数 = batch。`1` = 单请求串行（**bit 级可复现，AL 权威口径**）；`>1` = 饱和连续批处理 |
+| `MAX_NUM_BATCHED_TOKENS` | `8192` | prefill 分块 token 上限 |
+| `BATCH_SUBMIT` | `0` | `1` = 每批 `MAX_NUM_SEQS` 条提交、跑完再提交下一批（等价在线「客户端并发 = batch」→ 延迟不含排队、跨批 prefill 不交错；吞吐偏低） |
+| `CUDAGRAPH_SIZES_OVERRIDE` | 空 | 显式覆盖捕获尺寸，如 `"7,8,12,13,15,16,32,64"`；留空则自动推导（batch>1 时自动补 `k*(每请求每步 token)` 的 decode 形状，避免退回 eager） |
+
+```bash
+# batch=1（默认，既有基线口径不变）
+bash scripts/exp/offline_35w_rollout_enzh.sh bg
+
+# 饱和 batch=4：测吞吐
+MAX_NUM_SEQS=4 bash scripts/exp/offline_35w_rollout_enzh.sh bg
+
+# batch=4 且每批提交：拿无排队的单请求延迟
+MAX_NUM_SEQS=4 BATCH_SUBMIT=1 bash scripts/exp/offline_35w_rollout_enzh.sh bg
+```
+
+bench 现在还会打印单请求延迟（从 `RequestOutput.metrics` 汇总）：
+
+```
+延迟: TTFT p50=…ms p90=…ms p99=…ms | TPOT … | E2E …  (n=…)
+```
+
+`BATCH_SUBMIT=0` 时 `arrival_time` 都相同 → **TTFT 含排队等待**；`BATCH_SUBMIT=1` 时基本不含。
+
+> **batch>1 是新口径**：AL 会低于 batch=1（prefill 分块交错 / 抢占）、且不再 bit 级可复现，
+> 不能与 batch=1 的历史数（如 gsm8k 8.291 / agent_telechat 4.0536）混比。
+> 跑之前先确认 KV 够：`grep -m2 -E "GPU KV cache size|Maximum concurrency" <bench.log>`。
+
+---
+
 ## 确定性口径：`DETERMINISM`
 
 AL 对确定性 env 敏感（矩阵乘 K 维洗牌/位移会改累加顺序 → 贪心解码下 AL 偏移），所以把它做成显式参数：

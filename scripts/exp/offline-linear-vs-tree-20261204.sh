@@ -53,6 +53,10 @@ USER_DRAFT_PATH="${DRAFT_PATH:-}"          # 记住用户是否显式给了单�
 : "${ENABLE_THINKING:=true}"
 : "${ENABLE_PREFIX_CACHING:=0}"         # 统一关
 : "${DETERMINISM:=strict4}"             # strict4=默认(4 变量)；legacy=仅 HCCL strict（对齐历史基线，如 gsm8k 8.102）
+: "${MAX_NUM_SEQS:=1}"                # 1=单请求（bit 级确定，AL 权威）；>1=饱和批处理（新口径）
+: "${MAX_NUM_BATCHED_TOKENS:=8192}"
+: "${BATCH_SUBMIT:=0}"                  # 1=每批 MAX_NUM_SEQS 条提交（延迟不含排队）
+: "${CUDAGRAPH_SIZES_OVERRIDE:=}"
 : "${NUM_WARMUP:=16}"
 : "${PRECHECK_ENABLE:=1}"
 : "${PRECHECK_NUM:=10}"
@@ -61,7 +65,8 @@ USER_DRAFT_PATH="${DRAFT_PATH:-}"          # 记住用户是否显式给了单�
 : "${WAIT_RELEASE:=15}"
 export MODEL_PATH DATASET_DIR TENSOR_PARALLEL_SIZE NUM_SPEC BUDGET TOPK METHOD \
        CANDIDATE_SIZE MAX_TOKENS MAX_MODEL_LEN ENABLE_THINKING ENABLE_PREFIX_CACHING \
-       NUM_WARMUP PRECHECK_ENABLE PRECHECK_NUM PRECHECK_RATIO DETERMINISM
+       NUM_WARMUP PRECHECK_ENABLE PRECHECK_NUM PRECHECK_RATIO DETERMINISM \
+       MAX_NUM_SEQS MAX_NUM_BATCHED_TOKENS BATCH_SUBMIT CUDAGRAPH_SIZES_OVERRIDE
 
 # ---- 草稿清单：DRAFTS="tag|path tag|path"；没给则默认 2 个（b15 基线 + logq1203）----
 if [[ -z "${DRAFTS:-}" ]]; then
@@ -86,7 +91,7 @@ read -r -a LIMIT_ARR <<< "$LIMITS"
 echo "== 生效口径 $(date '+%F %T') =="
 for v in MODEL_PATH DATASET_DIR TENSOR_PARALLEL_SIZE NUM_SPEC BUDGET TOPK METHOD \
          CANDIDATE_SIZE MAX_TOKENS MAX_MODEL_LEN ENABLE_THINKING ENABLE_PREFIX_CACHING NUM_WARMUP \
-         DETERMINISM; do
+         DETERMINISM MAX_NUM_SEQS MAX_NUM_BATCHED_TOKENS BATCH_SUBMIT CUDAGRAPH_SIZES_OVERRIDE; do
   printf '  %-22s = %s\n' "$v" "${!v}"
 done
 for entry in "${DRAFT_ARR[@]}"; do
@@ -247,7 +252,10 @@ L = []
 L.append("# 线性 dspark vs 树投机 基线（统一口径）")
 L.append("")
 L.append(f"> 生成时间：{datetime.datetime.now():%Y-%m-%d %H:%M}；run：`{run_dir}`")
-L.append("> 统一口径：离线单请求（max_num_seqs=1）、prefix caching **关**、TP=16、num_spec=15、")
+L.append("> 统一口径：离线 max_num_seqs=" + os.environ.get("MAX_NUM_SEQS", "1")
+         + ("（单请求）" if os.environ.get("MAX_NUM_SEQS", "1") == "1" else "（饱和批处理，新口径）")
+         + "、batch_submit=" + os.environ.get("BATCH_SUBMIT", "0")
+         + "、prefix caching **关**、TP=16、num_spec=15、")
 L.append("> max_tokens=2048、max_model_len=262144、think=true、warmup=16 + precheck(10, 0.5)；")
 L.append("> 树投机 = best_first(MageTree)，budget=16、topk=4、CANDIDATE_SIZE=256。")
 L.append("> 确定性口径：DETERMINISM=" + os.environ.get("DETERMINISM", "strict4")
