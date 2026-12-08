@@ -50,7 +50,7 @@ def script_running(script_path, name):
     pats = []
     if script_path and script_path != "n/a":
         pats.append(re.escape(script_path))
-    pats.append(r"bash[ \t]+[^ \t]*" + re.escape(name) + r"\.sh")
+    pats.append(r"bash[ ]+[^ ]*" + re.escape(name) + r"\.sh")
     for p in pats:
         try:
             r = subprocess.run(["pgrep", "-f", p], capture_output=True)
@@ -61,12 +61,24 @@ def script_running(script_path, name):
     return False
 
 
+def dir_referenced(run_dir):
+    """有进程的 cmdline 引用了这个 run 目录（evaluate.py --output-dir / tail -f 等）。
+    用来区分「同名脚本在跑」时到底是哪个 run 在跑。"""
+    try:
+        return subprocess.run(["pgrep", "-f", re.escape(run_dir)],
+                              capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
 def collect_results(d):
-    """results/ 下的汇总 CSV：兼容 online/offline summary.csv 与各脚本自产的 csv。"""
+    """优先用 results/*summary.csv（顶层汇总）；没有才回落 results/*/*.csv。
+    不能两者都算——每个任务目录下还有 guidellm 的 acceptance.csv，会重复计数。"""
     n_tasks = n_fail = 0
     als = []
-    files = sorted(set(glob.glob(os.path.join(d, "results", "*.csv"))
-                       + glob.glob(os.path.join(d, "results", "*", "*.csv"))))
+    files = sorted(glob.glob(os.path.join(d, "results", "*summary.csv")))
+    if not files:
+        files = sorted(glob.glob(os.path.join(d, "results", "*", "*.csv")))
     for c in files:
         try:
             with open(c, newline="", encoding="utf-8") as f:
@@ -110,14 +122,18 @@ for meta in glob.glob(os.path.join(root, "*", "*", "meta.env")):
     if host in ("", "n/a"):
         host = env_kv.get("HOSTNAME", "") or "n/a"
     host = host.split(".")[0]
+    if len(host) > 22:
+        host = host[:21] + "…"
     commit = kv.get("GIT_COMMIT", "")
     if kv.get("GIT_DIRTY_FILES", "0") not in ("", "0"):
         commit += "*"
 
     n_tasks, n_fail, als = collect_results(d)
     done = any("ALL DONE" in tail_text(p) for p in glob.glob(os.path.join(d, "log", "*.log")))
+    has_log = bool(glob.glob(os.path.join(d, "log", "*")))
+    active = dir_referenced(d)
     dry = env_kv.get("DRY_RUN", "") == "1" or (
-        not n_tasks and not glob.glob(os.path.join(d, "log", "*")))
+        not n_tasks and not done and not active and not has_log)
 
     # 状态优先级：空跑 > 已完成 > 运行中 > 部分完成 > 无结果
     if dry:
@@ -126,7 +142,7 @@ for meta in glob.glob(os.path.join(root, "*", "*", "meta.env")):
         status = "完成" if not n_fail else f"完成（失败 {n_fail}）"
     elif done:
         status = "完成（无汇总）"
-    elif script_running(kv.get("SCRIPT", ""), name):
+    elif script_running(kv.get("SCRIPT", ""), name) and active:
         status = "运行中"
     elif n_tasks:
         status = f"部分完成（{n_tasks}）"
