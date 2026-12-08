@@ -88,7 +88,7 @@ MAX_NUM_SEQS=4 BATCH_SUBMIT=1 bash scripts/exp/offline_35w_rollout_enzh.sh bg
 端到端吞吐/延迟受调度与 prefill 交错影响、跨次有噪声；要拿**可比较的定论**用算子级 median：
 
 ```bash
-# batch=4 固定形状，3 模式 × 3 遍，产出对齐 magetree-experiment.md 第二节的表
+# batch=4 固定形状，dspark(线性) vs MageTree(best_first)，各 3 遍，产出对齐 magetree-experiment.md 第二节的表
 bash scripts/tmp/profile-batch4-stages-20261208.sh bg
 
 # 退回 batch=1（与旧文档同量纲）

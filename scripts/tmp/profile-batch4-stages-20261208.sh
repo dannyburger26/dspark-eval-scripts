@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 算子级阶段时延（固定形状 batch=N）：dspark(线性) / MageTree(best_first) / beam，各 REPEAT 遍取中位数。
+# 算子级阶段时延（固定形状 batch=N）：dspark(线性) vs MageTree(best_first)，各 REPEAT 遍取中位数。
+#   beam 默认不跑（不在对比范围）；需要时 MODES="linear tree:best_first tree:beam"。
 #   产出：stage_summary.md（对齐 data-summary/magetree-experiment.md 第二节结构）+ stage_summary.csv
 #
 # 用法：
@@ -48,7 +49,7 @@ fi
 : "${PROFILE_MAX_TOKENS:=512}"          # ~70 步/请求，阶段 median 更稳
 : "${REPEAT:=3}"                        # 每个模式 profile 几遍（同一次启动内）
 : "${SKIP_STEPS:=5}"                    # 每遍丢掉前几步
-: "${MODES:=linear tree:best_first tree:beam}"
+: "${MODES:=linear tree:best_first}"   # 默认只比 dspark(线性) 与 MageTree(best_first)
 export MODEL_PATH TENSOR_PARALLEL_SIZE NUM_SPEC BUDGET TOPK METHOD CANDIDATE_SIZE MAX_MODEL_LEN DETERMINISM
 read -r -a MODE_ARR <<< "$MODES"
 
