@@ -131,6 +131,19 @@ PROFILE_PROMPT = os.environ.get(
     "artificial intelligence.",
 )
 PROFILE_MAX_TOKENS = int(os.environ.get("PROFILE_MAX_TOKENS", "256"))  # ~47 decode 步，阶段 median 够稳
+# profile 的 batch 与形状控制。形状固定三要素：
+#   ① PROFILE_BATCH 条相同 prompt（输入等长）
+#   ② PROFILE_EQUAL_LEN=1 → ignore_eos + min_tokens=max_tokens（输出等长，N 条同时结束）
+#   ③ MAX_NUM_SEQS >= PROFILE_BATCH（真 batch=N，下面会自动抬到 PROFILE_BATCH）
+# batch>1 时 ② 默认自动打开；否则 4 条陆续结束 → 形状不固定，阶段 median 失真。
+PROFILE_BATCH = int(os.environ.get("PROFILE_BATCH", "1"))
+PROFILE_EQUAL_LEN = os.environ.get(
+    "PROFILE_EQUAL_LEN", "1" if PROFILE_BATCH > 1 else "0"
+) == "1"
+PROFILE_REPEAT = int(os.environ.get("PROFILE_REPEAT", "1"))   # 同一次启动内 profile 多遍（省掉重复起服务）
+if MODE == "profile" and PROFILE_BATCH > MAX_NUM_SEQS:
+    print(f"[profile] MAX_NUM_SEQS {MAX_NUM_SEQS} → {PROFILE_BATCH}（profile 需要真 batch={PROFILE_BATCH}）")
+    MAX_NUM_SEQS = PROFILE_BATCH
 
 def _cudagraph_sizes(spec_mode: str, num_spec: int, budget: int, max_num_seqs: int, override: str) -> list[int]:
     """cudagraph 捕获尺寸（每步 token 数）：tree 用大列表、linear 用小列表（对应 start_treedspark.sh）。
@@ -314,16 +327,20 @@ def find_kernel_details(profiler_dir: str) -> str | None:
 
 
 def _run_profile(llm) -> int:
-    """profile 模式（参考 bench.sh 的 profile 子命令）：warmup 后 profile 单请求。
+    """profile 模式：warmup 后 profile **固定形状**的 decode 稳态，供 parse_stage_timing.py 取各阶段 median。
 
-    与 bench（AL/正确率）完全独立，不共用 gsm8k 数据集；只用固定 prompt + 固定
-    max_tokens 生成少量 decode 步，供 parse_stage_timing.py 取各阶段 median。
+    与 bench（AL/正确率）完全独立，不共用数据集；只用固定 prompt + 固定 max_tokens。
+    形状固定靠：N 条相同 prompt + ignore_eos/min_tokens（等长输出）+ MAX_NUM_SEQS>=N。
+    同一次启动内可 profile 多遍（PROFILE_REPEAT），省掉重复起服务。
 
     关键：离线 LLM() 的 torch profiler 需手动 start_profile/stop_profile 触发，
-    且 kernel_details.csv 要 analysise() 从 *_ascend_pt 原始 trace 生成。
+    且 kernel_details.csv 要 analyse() 从 *_ascend_pt 原始 trace 生成。
     """
     import glob
     import shutil
+
+    batch = PROFILE_BATCH
+    prompts = [PROFILE_PROMPT] * batch
 
     warmup_sampling = SamplingParams(
         output_kind=RequestOutputKind.FINAL_ONLY,
@@ -332,17 +349,19 @@ def _run_profile(llm) -> int:
         top_k=0,
         max_tokens=128,
     )
-    print("WARMUP (profile, 5x fixed prompt) ...")
+    print(f"WARMUP (profile, 5x batch={batch} fixed prompt) ...")
     for _ in range(5):
-        llm.generate([PROFILE_PROMPT], warmup_sampling)
+        llm.generate(prompts, warmup_sampling)
     print("WARMUP DONE")
 
+    extra = {"ignore_eos": True, "min_tokens": PROFILE_MAX_TOKENS} if PROFILE_EQUAL_LEN else {}
     sampling = SamplingParams(
         output_kind=RequestOutputKind.FINAL_ONLY,
         temperature=0.0,
         top_p=1.0,
         top_k=0,
         max_tokens=PROFILE_MAX_TOKENS,
+        **extra,
     )
 
     # 采集前清空旧数据，避免匹配到上一组的 kernel_details.csv
@@ -352,58 +371,60 @@ def _run_profile(llm) -> int:
             if os.path.isdir(p):
                 shutil.rmtree(p, ignore_errors=True)
 
-    print(f"PROFILE start -> 单请求 max_tokens={PROFILE_MAX_TOKENS} ...")
-    llm.start_profile()
-    llm.generate([PROFILE_PROMPT], sampling)
-    llm.stop_profile()
-    print("PROFILE stop")
+    per_req = (BUDGET + 1) if SPEC_MODE == "tree" else (NUM_SPEC + 1)
+    print(f"PROFILE start -> batch={batch} max_tokens={PROFILE_MAX_TOKENS} "
+          f"equal_len={int(PROFILE_EQUAL_LEN)} repeat={PROFILE_REPEAT}；"
+          f"每步 token 数={batch}×{per_req}={batch * per_req}（cudagraph sizes={CUDAGRAPH_SIZES}）")
 
-    # 等 flush（profile 数据由引擎异步写盘，轮询 *_ascend_pt 目录 mtime 直到稳定）
-    print("等待 profiling 数据 flush ...")
-    time.sleep(3)
-    rank0 = None
-    for _ in range(20):
-        dirs = sorted(
-            glob.glob(os.path.join(PROFILER_DIR, "*_ascend_pt")),
-            key=os.path.getmtime,
-            reverse=True,
-        )
-        if dirs:
-            rank0 = next(
-                (d for d in dirs if "_rank0_" in os.path.basename(d)), dirs[0]
-            )
-            break
-        time.sleep(2)
-
-    if rank0 is None:
-        print(f"[WARN] 未找到 *_ascend_pt 目录（profiler_dir={PROFILER_DIR}），profiler 未触发")
-        return 1
-    print(f"rank0 目录: {rank0}")
-
-    # analyse 生成 ASCEND_PROFILER_OUTPUT/kernel_details.csv + trace_view.json
-    print("analyse（生成 kernel_details.csv，约 40s）...")
-    try:
-        from torch_npu.profiler.profiler import analyse
-        analyse(rank0)
-    except Exception as e:
-        print(f"[WARN] analyse 失败: {e}")
-        return 1
-
-    csv_path = os.path.join(rank0, "ASCEND_PROFILER_OUTPUT", "kernel_details.csv")
-    if not os.path.exists(csv_path):
-        csv_path = find_kernel_details(PROFILER_DIR)
+    csv_paths: list[str] = []
+    seen: set[str] = set()
+    for r in range(1, PROFILE_REPEAT + 1):
+        llm.start_profile()
+        llm.generate(prompts, sampling)
+        llm.stop_profile()
+        print(f"PROFILE stop (pass {r}/{PROFILE_REPEAT})，等待 flush ...")
+        time.sleep(3)
+        rank0 = None
+        for _ in range(20):
+            dirs = [d for d in sorted(glob.glob(os.path.join(PROFILER_DIR, "*_ascend_pt")),
+                                      key=os.path.getmtime, reverse=True) if d not in seen]
+            if dirs:
+                rank0 = next((d for d in dirs if "_rank0_" in os.path.basename(d)), dirs[0])
+                break
+            time.sleep(2)
+        if rank0 is None:
+            print(f"[WARN] pass {r}: 未找到新的 *_ascend_pt 目录（profiler_dir={PROFILER_DIR}）")
+            continue
+        seen.add(rank0)
+        print(f"pass {r} rank0 目录: {rank0}")
+        print("analyse（生成 kernel_details.csv，约 40s）...")
+        try:
+            from torch_npu.profiler.profiler import analyse
+            analyse(rank0)
+        except Exception as e:
+            print(f"[WARN] pass {r}: analyse 失败: {e}")
+            continue
+        csv_path = os.path.join(rank0, "ASCEND_PROFILER_OUTPUT", "kernel_details.csv")
+        if not os.path.exists(csv_path):
+            csv_path = find_kernel_details(rank0) or find_kernel_details(PROFILER_DIR)
+        if csv_path and os.path.exists(csv_path):
+            csv_paths.append(csv_path)
+            print(f"pass {r} kernel_details.csv: {csv_path}")
+        else:
+            print(f"[WARN] pass {r}: 未找到 kernel_details.csv")
 
     print("\n========== Profiling ==========")
-    if csv_path and os.path.exists(csv_path):
-        print(f"kernel_details.csv: {csv_path}")
-        print(
-            f"解析阶段时延: python3 parse_stage_timing.py {csv_path} "
-            f"--num-spec {NUM_SPEC} --budget {BUDGET}"
-        )
-        print("吞吐推导: ms/token = 阶段合计/AL，吞吐 = 1000 / (ms/token)")
-        return 0
-    print(f"[WARN] 未找到 kernel_details.csv（profiler_dir={PROFILER_DIR}）")
-    return 1
+    if not csv_paths:
+        print(f"[WARN] 没有任何 kernel_details.csv（profiler_dir={PROFILER_DIR}）")
+        return 1
+    manifest = os.path.join(PROFILER_DIR, "csv_list.txt")
+    with open(manifest, "w", encoding="utf-8") as f:
+        f.write("\n".join(csv_paths) + "\n")
+    print(f"CSV 清单: {manifest}（{len(csv_paths)} 遍）")
+    print(f"解析阶段时延: python3 scripts/parse_stage_timing.py <csv> "
+          f"--num-spec {NUM_SPEC} --budget {BUDGET} --batch {batch} --skip-steps 5")
+    print("口径: ms/step(batch=N) = 阶段合计；ms/step(单请求等效) = 合计 / N；ms/token = 单请求等效 / AL")
+    return 0
 
 
 def _percentile(vals: list[float], q: float) -> float | None:

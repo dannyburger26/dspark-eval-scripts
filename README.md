@@ -83,6 +83,23 @@ MAX_NUM_SEQS=4 bash scripts/exp/offline_35w_rollout_enzh.sh bg
 MAX_NUM_SEQS=4 BATCH_SUBMIT=1 bash scripts/exp/offline_35w_rollout_enzh.sh bg
 ```
 
+### 算子级阶段时延（固定形状 profile）
+
+端到端吞吐/延迟受调度与 prefill 交错影响、跨次有噪声；要拿**可比较的定论**用算子级 median：
+
+```bash
+# batch=4 固定形状，3 模式 × 3 遍，产出对齐 magetree-experiment.md 第二节的表
+bash scripts/tmp/profile-batch4-stages-20261208.sh bg
+
+# 退回 batch=1（与旧文档同量纲）
+PROFILE_BATCH=1 bash scripts/tmp/profile-batch4-stages-20261208.sh bg
+```
+
+- 形状固定三要素：`PROFILE_BATCH` 条相同 prompt + `ignore_eos`/`min_tokens`（等长输出）+ `MAX_NUM_SEQS>=PROFILE_BATCH`（自动抬）
+- `scripts/parse_stage_timing.py` 用 `--batch` 按 batch 缩放 anchor 形状（结构化匹配，不再依赖精确字符串），
+  输出 median + p10/p90，`--skip-steps` 丢掉 prefill 污染，**解析到 0 步会退出码 2 并打印期望形状/命中数**
+- 报告同时给 `ms/step(batch=N)` 与 `ms/step(单请求等效 = 合计/N)`，并可选用 `MEASURED_JSON` 做「算子 vs 实测」一致性校验
+
 batch=4 的完整对照（dspark 线性 vs MageTree，9 个开源数据集，产出与
 `data-summary/magetree-experiment.md` 同结构的 report.md）：
 
