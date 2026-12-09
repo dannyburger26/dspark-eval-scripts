@@ -108,7 +108,10 @@ def main():
             if n_msgs and marks < n_msgs:
                 n_markbad += 1
 
-            if tool_names and any(("[" + t + "]") in got or ("\"" + t + "\"") in got[:200000] for t in tool_names[:5]):
+            # 只认「段首」出现的 [工具名]（真正的泄漏会是这种伪消息）；内容里出现的同名字符串不算。
+            # 注：逐条一致本身就是「prompt 只由 messages 构成」的字节级证明，这里只是额外兜底。
+            if tool_names and any(got.startswith("[" + t + "] ") or ("\n\n[" + t + "] ") in got
+                                  for t in tool_names if t):
                 n_toolleak += 1
 
             if a.show and shown < a.show:
@@ -131,7 +134,7 @@ def main():
         for i, why in diffs:
             print(f"    第 {i} 条: {why}")
     print(f"role 标记偏少   : {n_markbad}（标记数 < messages 条数，可能丢消息；内容里含同名字符串会造成误报）")
-    print(f"tools 疑似泄漏  : {n_toolleak}")
+    print(f"tools 段首泄漏  : {n_toolleak}（0 即可；逐条一致已从字节级保证 prompt 只含 messages）")
     return 0 if (n_diff == 0 and extra == 0) else 1
 
 
