@@ -7,11 +7,14 @@
 #   bash scripts/tmp/run-pool-20261209.sh add "<命令>" [名字]
 #   bash scripts/tmp/run-pool-20261209.sh status
 #   bash scripts/tmp/run-pool-20261209.sh stop             # 跑完当前任务后退出
+#   bash scripts/tmp/run-pool-20261209.sh cancel <名字>     # 移除未执行的待办任务（移到 cancelled/，可恢复）
+#   bash scripts/tmp/run-pool-20261209.sh cancel --all      # 取消全部待办
+#   bash scripts/tmp/run-pool-20261209.sh abort [名字]      # 中止正在跑的任务（记为 failed，daemon 继续）
 #
 # 目录结构（$POOL_DIR，默认 $WORK_ROOT/pool）：
 #   pending/<名字>.task   待办（daemon 按文件名排序取，名字建议带时间戳）
 #   running/<名字>.task   正在跑（.log 是它的输出）
-#   done/<名字>.{task,log,rc} / failed/<名字>.{task,log,rc}
+#   done/<名字>.{task,log,rc} / failed/<名字>.{task,log,rc} / cancelled/<名字>.task
 #   pool.log  pool.pid  STOP
 #
 # 环境变量：POOL_DIR、POLL（空闲轮询秒数，默认 10）、QUEUE_WAIT（等 NPU 释放上限，默认 600）
@@ -72,6 +75,52 @@ add_task() {
   echo "[pool] 已加入 pending/$name.task"
 }
 
+cancel_task() {
+  ensure_dirs
+  mkdir -p "$POOL_DIR/cancelled"
+  if [[ "${1:-}" == "--all" ]]; then
+    local f n=0
+    for f in "$POOL_DIR"/pending/*.task; do
+      [[ -e "$f" ]] || continue
+      mv "$f" "$POOL_DIR/cancelled/$(basename "$f")"
+      n=$((n + 1))
+    done
+    echo "[pool] 已取消 $n 个待办任务（移到 cancelled/，需要时 mv 回 pending/ 即可恢复）"
+    return 0
+  fi
+  local name="${1:?用法: cancel <名字> | cancel --all}"
+  name="${name%.task}"
+  local f="$POOL_DIR/pending/$name.task"
+  [[ -e "$f" ]] || { echo "[pool] pending 里没有 ${name}（可能已在跑、已完成或名字不对）" >&2; return 1; }
+  mv "$f" "$POOL_DIR/cancelled/$name.task"
+  echo "[pool] 已取消 ${name}（移到 cancelled/，需要时 mv 回 pending/ 即可恢复）"
+}
+
+abort_task() {
+  ensure_dirs
+  local name="${1:-}" f base pid
+  if [[ -n "$name" ]]; then
+    f="$POOL_DIR/running/$name.task"
+  else
+    f="$(ls -1 "$POOL_DIR"/running/*.task 2>/dev/null | head -1 || true)"
+  fi
+  [[ -n "$f" && -e "$f" ]] || { echo "[pool] 没有正在跑的任务" >&2; return 1; }
+  base="$(basename "$f" .task)"
+  pid="$(cat "$POOL_DIR/running/$base.pid" 2>/dev/null || true)"
+  echo "[pool] 中止 $base (pid=${pid:-未知})"
+  [[ -n "$pid" ]] && kill -TERM "$pid" 2>/dev/null
+  sleep 3
+  # 实验脚本会带起 evaluate.py / vllm，一并清掉；daemon 随后会等 NPU 释放再取下一个
+  pkill -f "scripts/evaluate/evaluate.py" 2>/dev/null || true
+  bash "$REPO_ROOT/scripts/start_treedspark.sh" stop 2>/dev/null || true
+  pkill -9 -f vllm 2>/dev/null || true
+  pkill -9 -f VLLMWorker 2>/dev/null || true
+  if command -v npu-smi >/dev/null 2>&1; then
+    npu-smi info 2>/dev/null | awk -F'|' '/VLLMWorker/{gsub(/ /,"",$3); print $3}' | sort -un | xargs -r kill -9 2>/dev/null || true
+  fi
+  echo "[pool] 已中止 ${base}（会被记为 failed，daemon 继续跑下一个）"
+}
+
 show_status() {
   ensure_dirs
   local pid
@@ -83,7 +132,7 @@ show_status() {
   fi
   [[ -f "$POOL_DIR/STOP" ]] && echo "STOP: 已请求停止（跑完当前任务后退出）"
   local d n
-  for d in running pending failed done; do
+  for d in running pending failed done cancelled; do
     n=$(ls -1 "$POOL_DIR/$d"/*.task 2>/dev/null | wc -l | tr -d ' ')
     echo "$d: $n"
     ls -1t "$POOL_DIR/$d" 2>/dev/null | head -5 | sed 's/^/    /'
@@ -103,7 +152,7 @@ daemon() {
   # 变量后紧跟全角字符会被 bash 当成变量名的一部分，必须写 ${VAR}
   echo "[pool] $(date '+%F %T') 启动，池目录 ${POOL_DIR}，轮询 ${POLL}s"
 
-  local next base rc dest
+  local next base rc dest child
   while true; do
     next="$(ls -1 "$POOL_DIR/pending"/*.task 2>/dev/null | sort | head -1 || true)"
     if [[ -z "$next" ]]; then
@@ -119,8 +168,13 @@ daemon() {
     base="$(basename "$next" .task)"
     mv "$next" "$POOL_DIR/running/$base.task"
     echo "[pool] $(date '+%F %T') 开始 $base"
-    bash -c "$(cat "$POOL_DIR/running/$base.task")" > "$POOL_DIR/running/$base.log" 2>&1
+    # 后台起 + wait，这样 abort 能拿到 pid；日志仍写 running/<名字>.log
+    bash -c "$(cat "$POOL_DIR/running/$base.task")" > "$POOL_DIR/running/$base.log" 2>&1 &
+    child=$!
+    printf '%s\n' "$child" > "$POOL_DIR/running/$base.pid"
+    wait "$child"
     rc=$?
+    rm -f "$POOL_DIR/running/$base.pid"
     echo "[pool] $(date '+%F %T') 结束 $base rc=$rc"
     dest=done
     [[ $rc -eq 0 ]] || dest=failed
@@ -141,5 +195,7 @@ case "${1:-help}" in
   add)    shift; add_task "$@" ;;
   status|list) show_status ;;
   stop)   ensure_dirs; touch "$POOL_DIR/STOP"; echo "[pool] 已写 STOP：跑完当前任务且没有待办时退出" ;;
+  cancel) shift; cancel_task "$@" ;;
+  abort)  shift; abort_task "$@" ;;
   *)      sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
 esac
