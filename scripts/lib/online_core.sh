@@ -16,6 +16,7 @@
 #   WARMUP_MODE(curl|eval) WARMUP_N WARMUP_DATASET
 #   REPEAT PER_TASK_RESTART FORCE
 #   EVAL_PY VENV_PY TARGET PORT SERVED_NAME TREE_SPEC ENABLE_PROFILER ENABLE_PREFIX_CACHING
+#   ONLY_DATASETS(ds1,ds2) ONLY_THINK(true|false) ONLY_DRAFTS(草稿标签1,标签2)  # 任务过滤
 
 ONLINE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$ONLINE_LIB_DIR/common.sh"
@@ -170,8 +171,20 @@ online_summarize() {
   echo "汇总: $RESULTS_ROOT/online_summary.csv"
 }
 
-# 任务过滤：ONLY_DATASETS=ds1,ds2 只跑这些数据集；ONLY_THINK=true|false 只跑一种 think 状态。
-# 用来做单格对照（如串行 vs 并发16），不必改脚本或等全部任务跑完。
+# 任务过滤：ONLY_DATASETS=ds1,ds2 只跑这些数据集；ONLY_THINK=true|false 只跑一种 think 状态；
+# ONLY_DRAFTS=tag1,tag2 只跑这些草稿（按任务行第 1 列的草稿标签匹配）。
+# 用来做单格对照（如串行 vs 并发16）或只补某一个草稿，不必改脚本或等全部任务跑完。
+online_draft_selected() {
+  local tag="$1" want found
+  [[ -n "${ONLY_DRAFTS:-}" ]] || return 0
+  found=0
+  local IFS=,
+  for want in $ONLY_DRAFTS; do
+    [[ "$want" == "$tag" ]] && { found=1; break; }
+  done
+  [[ $found -eq 1 ]]
+}
+
 online_task_selected() {
   local ds="$1" think="$2" want found
   if [[ -n "${ONLY_DATASETS:-}" ]]; then
@@ -217,12 +230,14 @@ online_run_tasks() {
       "EVAL_PY" "$EVAL_PY" \
       "VENV_PY" "$VENV_PY" \
       "ONLY_DATASETS" "${ONLY_DATASETS:-（不过滤）}" \
-      "ONLY_THINK" "${ONLY_THINK:-（不过滤）}"
+      "ONLY_THINK" "${ONLY_THINK:-（不过滤）}" \
+      "ONLY_DRAFTS" "${ONLY_DRAFTS:-（不过滤）}"
     local l t d s n th dd kept=0
     for l in "${lines[@]}"; do
       l="${l%%$'\r'}"
       [[ -z "$l" || "${l:0:1}" == "#" ]] && continue
       IFS='|' read -r t d s n th dd <<< "$l"
+      online_draft_selected "$t" || continue
       online_task_selected "$s" "$th" || continue
       kept=$((kept + 1))
       dd="${dd:-$DATASET_DIR}"
@@ -230,7 +245,7 @@ online_run_tasks() {
       [[ -f "${dd}/${s}.jsonl" ]] || echo "        [warn] 数据集文件不存在: ${dd}/${s}.jsonl"
       [[ -d "$d" ]] || echo "        [warn] 草稿目录不存在: $d"
     done
-    [[ $kept -gt 0 ]] || { echo "[ERR] 过滤条件没匹配到任何任务（ONLY_DATASETS=${ONLY_DATASETS:-} ONLY_THINK=${ONLY_THINK:-}）" >&2; exit 1; }
+    [[ $kept -gt 0 ]] || { echo "[ERR] 过滤条件没匹配到任何任务（ONLY_DATASETS=${ONLY_DATASETS:-} ONLY_THINK=${ONLY_THINK:-} ONLY_DRAFTS=${ONLY_DRAFTS:-}）" >&2; exit 1; }
     return 0
   fi
 
@@ -244,6 +259,7 @@ online_run_tasks() {
     line="${line%%$'\r'}"
     [[ -z "$line" || "${line:0:1}" == "#" ]] && continue
     IFS='|' read -r draft_tag draft ds limit think ds_dir <<< "$line"
+    online_draft_selected "$draft_tag" || continue
     online_task_selected "$ds" "$think" || continue
     kept=$((kept + 1))
     ds_dir="${ds_dir:-$DATASET_DIR}"
@@ -263,7 +279,7 @@ online_run_tasks() {
     done
   done
 
-  [[ $kept -gt 0 ]] || { echo "[ERR] 过滤条件没匹配到任何任务（ONLY_DATASETS=${ONLY_DATASETS:-} ONLY_THINK=${ONLY_THINK:-}）" >&2; exit 1; }
+  [[ $kept -gt 0 ]] || { echo "[ERR] 过滤条件没匹配到任何任务（ONLY_DATASETS=${ONLY_DATASETS:-} ONLY_THINK=${ONLY_THINK:-} ONLY_DRAFTS=${ONLY_DRAFTS:-}）" >&2; exit 1; }
   [[ "$PER_TASK_RESTART" != "1" && -n "$cur_draft" ]] && online_stop
   online_summarize
   echo "==== ALL DONE ===="
