@@ -25,8 +25,13 @@
 """
 import argparse
 import json
+import re
 import statistics
 import sys
+
+# 原始数据里常见没配对的 emoji 转义（如单独的 \ud83d），json.loads 会还原成孤立 surrogate，
+# 写 UTF-8 时会抛 UnicodeEncodeError。统一替换成 U+FFFD（替换字符），保留长度并标记数据损坏。
+SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 
 def to_text(content):
@@ -71,11 +76,12 @@ def main():
     a = ap.parse_args()
 
     n_lines = n_ok = n_skip = n_long = 0
+    n_fixed = n_fixed_chars = 0
     reasons = {}
     lengths = []
 
     with open(a.src, "r", encoding="utf-8", errors="replace") as fin, \
-         open(a.dst, "w", encoding="utf-8") as fout:
+         open(a.dst, "w", encoding="utf-8", errors="replace") as fout:
         for line in fin:
             line = line.strip()
             if not line:
@@ -97,6 +103,11 @@ def main():
             if a.max_chars and len(prompt) > a.max_chars:
                 n_long += 1
                 continue
+            n_sur = len(SURROGATE_RE.findall(prompt))
+            if n_sur:
+                prompt = SURROGATE_RE.sub("\ufffd", prompt)
+                n_fixed += 1
+                n_fixed_chars += n_sur
             fout.write(json.dumps({"prompt": prompt}, ensure_ascii=False) + "\n")
             n_ok += 1
             lengths.append(len(prompt))
@@ -106,6 +117,8 @@ def main():
     print(f"跳过            : {n_skip}" + (f"  明细: {reasons}" if reasons else ""))
     if n_long:
         print(f"超长丢弃        : {n_long} (--max-chars {a.max_chars})")
+    if n_fixed:
+        print(f"孤立代理字符修复: {n_fixed} 条记录 / {n_fixed_chars} 个字符 → U+FFFD")
     if lengths:
         print(f"prompt 字符数   : min={min(lengths)}  p50={int(statistics.median(lengths))}  max={max(lengths)}")
         print(f"约合 token 上限 : ~{max(lengths)//2}（按 ~2 字符/token 粗估，评测前用 tokenizer 复核）")
