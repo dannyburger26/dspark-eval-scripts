@@ -197,21 +197,39 @@ def _render_turns(v) -> str:
     return parts[0]          # first：多轮只取首轮
 
 
+_KNOWN_KEYS = ("prompt", "question", "problem", "instruction", "input", "text", "turns")
+
+
+def _prompt_source(row: dict) -> str:
+    """这一行的 prompt 取自哪个字段（用于打印来源分布 / 告警）。"""
+    if PROMPT_FIELD == "json_row":
+        return "json_row"
+    if PROMPT_FIELD:
+        return PROMPT_FIELD if PROMPT_FIELD in row else "missing"
+    for key in _KNOWN_KEYS:
+        if key in row and row[key]:
+            return key
+    return "json_row"
+
+
 def _extract_prompt(row: dict) -> str:
+    if PROMPT_FIELD == "json_row":          # 复现历史口径：整行 JSON
+        return json.dumps(row, ensure_ascii=False)
     if PROMPT_FIELD:
         if PROMPT_FIELD not in row:
             raise SystemExit(f"PROMPT_FIELD={PROMPT_FIELD} 但该行没有这个字段: {list(row)}")
         v = row[PROMPT_FIELD]
         return _render_turns(v) if PROMPT_FIELD == "turns" else (
             json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v))
-    for key in ("prompt", "question", "problem", "instruction", "input", "text"):
+    for key in _KNOWN_KEYS:
         if key in row and row[key]:
             v = row[key]
-            if isinstance(v, list):  # mt-bench turns 等
+            if key == "turns":
+                return _render_turns(v)
+            if isinstance(v, list):  # mt-bench 等
                 return json.dumps(v, ensure_ascii=False)
             return str(v)
-    # 回退：整行 JSON。注意 gsm8k 这类只有 turns 字段的数据集会走到这里，
-    # 喂给模型的是 {"turns": [...]} 而不是题目本身 —— 想要真实题目请设 PROMPT_FIELD=turns。
+    # 没有任何可用字段 → 整行 JSON（会在日志里告警）
     return json.dumps(row, ensure_ascii=False)
 
 
@@ -703,10 +721,15 @@ def _run_bench(llm) -> int:
         prompts.append(p)
 
     print(f"数据集: {DATASET_PATH} ({len(prompts)} 题)")
-    print(f"prompt 来源: {PROMPT_FIELD or '自动（已知字段 → 否则回退 json.dumps(row)）'}"
-          + (f"  turns 模式={PROMPT_TURNS_MODE}" if PROMPT_FIELD == "turns" else ""))
+    srcs = {}
+    for row in lines:
+        k = _prompt_source(row)
+        srcs[k] = srcs.get(k, 0) + 1
+    print(f"prompt 来源分布: {srcs}" + (f"  turns 模式={PROMPT_TURNS_MODE}" if "turns" in srcs else ""))
     print(f"首条 prompt 前 120 字符: {questions[0][:120]!r}")
-    if PROMPT_FIELD == "turns":
+    if srcs.get("json_row"):
+        print(f"[warn] {srcs['json_row']}/{len(lines)} 行用了整行 JSON（PROMPT_FIELD=json_row 或该行没有可用字段）")
+    if "turns" in srcs:
         multi = sum(1 for row in lines if isinstance(row.get("turns"), list) and len(row["turns"]) > 1)
         if multi:
             print(f"[warn] {multi}/{len(lines)} 行是多轮 turns（>1），PROMPT_TURNS_MODE={PROMPT_TURNS_MODE}")

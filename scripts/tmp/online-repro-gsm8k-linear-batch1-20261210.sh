@@ -69,19 +69,26 @@ def render_turns(v):
     return parts[0]
 
 
+KNOWN_KEYS = ("prompt", "question", "problem", "instruction", "input", "text", "turns")
+
+
 def extract(row):
     """与 offline_tree_bench.py 的 _extract_prompt 完全一致（否则 prompt 文本不同，AL 不可比）。"""
+    if PROMPT_FIELD == "json_row":          # 复现历史口径：整行 JSON
+        return json.dumps(row, ensure_ascii=False)
     if PROMPT_FIELD:
         if PROMPT_FIELD not in row:
             raise SystemExit(f"PROMPT_FIELD={PROMPT_FIELD} 但该行没有这个字段: {list(row)}")
         v = row[PROMPT_FIELD]
         return render_turns(v) if PROMPT_FIELD == "turns" else (
             json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v))
-    for key in ("prompt", "question", "problem", "instruction", "input", "text"):
+    for key in KNOWN_KEYS:
         if key in row and row[key]:
             v = row[key]
+            if key == "turns":
+                return render_turns(v)
             return json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v)
-    return json.dumps(row, ensure_ascii=False)      # gsm8k 只有 turns 字段 → 走这条回退
+    return json.dumps(row, ensure_ascii=False)
 
 
 def usable(path):
