@@ -2,15 +2,15 @@
 # 上游 vllm-tools/offline_test.py 的副本 —— 只做「能跑起来」的最小改动，不与我们的口径对齐。
 #
 # 上游来源：vllm-tools/offline_test.py（chenaoxuan/vllm-tools，私有仓库）
-# 改动只有 main() 之前那一段（模型/草稿/method/TP/数据路径/prompt 字段/关判分/结果目录），
-# 其余（think=False、不预热、strict4、prefix caching 关、max_num_seqs=16、max_model_len=2048、
-#       enforce_eager、in-flight=16、num_prompts=100、p_i 两位小数）全部保持上游原样。
+# 就地改动（都在 Config 区，标注了「上游默认」）：
+#   model_name / draft_name / dataset_path / results_dir / score_accuracy
+#   tensor_parallel_size 1→4（29B 单卡放不下）/ speculative_config.method dflash→dspark
+#   DATASETS["gsm8k"].source → ("turns",) 并去掉 suffix（我们的数据后缀已内置）
+# 其余全部保持上游默认：think=False、不预热、strict4、prefix caching 关、max_num_seqs=16、
+#   max_model_len=2048、enforce_eager、in-flight=16、num_prompts=100、p_i 两位小数。
 #
 # 用法：
 #   python3 scripts/tmp/vllm-tools-offline-test-29b-20261210.py
-#
-# 预期与我们的离线结果（run 0030：AL 7.470 / p1 0.885）不同，主要来自上游默认口径：
-#   think=False、strict4（我们 legacy）、不预热不减 baseline、max_model_len=2048 会截断输出
 
 import os
 
@@ -53,13 +53,13 @@ INVALID = -9999999
 # score_accuracy=False measures performance only.
 dataset_name = "gsm8k"
 # <dataset_name>.jsonl in this directory.
-dataset_path = "/home/datasets"
-score_accuracy = True
-results_dir = "/home/results"
+dataset_path = "/hpfs/huawei-2607/shangxt/evaldata"   # 上游默认 /home/datasets
+score_accuracy = False   # 我们的行没有 answer 字段，gsm8k_gold() 会 KeyError
+results_dir = "/hpfs/yfb/runs/tmp/vllm-tools-29b"   # 上游默认 /home/results（不可写）
 num_prompts = 100
 
-model_name = "/home/data/Qwen3-8B"
-draft_name = "/home/data/Qwen3-8B-DFlash-b16"
+model_name = "/hpfs/huawei/lzx/weights/xingchen4/29b_12.05T_wodsa_id20_s3_256k_8_260903_1000_final_hf"   # 上游默认 Qwen3-8B
+draft_name = "/hpfs/huawei-2607/shangxt/Telecom-29B/open_perfect_80w_no_thinking_full_vocab_1014_32_96_b15/checkpoints/checkpoint_best"   # 上游默认 Qwen3-8B-DFlash-b16；我们用 b15（block_size=15）
 # draft_name = "/home/data/dspark_qwen3_8b_block7"
 # model_name = "/home/data/DeepSeek-V4-Flash-DSpark-w4a8-test"
 # draft_name = "/home/data/DeepSeek-V4-Flash-DSpark-w4a8-test"
@@ -73,14 +73,14 @@ llm_kwargs = dict(
     # -------------------- Parallel: dp / ep / tp --------------------
     data_parallel_size=1,
     enable_expert_parallel=False,
-    tensor_parallel_size=1,
+    tensor_parallel_size=4,   # 上游默认 1（Qwen3-8B）；29B 单卡放不下，硬件必需
     # -------------------- Batch: seqs / model_len / batched_tokens --------------------
     max_num_seqs=16,
     max_model_len=2048,
     max_num_batched_tokens=16 * 1024,
     # -------------------- Speculation (None disables) --------------------
     speculative_config={
-        "method": "dflash",
+        "method": "dspark",   # 上游默认 dflash（配 Qwen3-8B-DFlash）；我们的草稿是 dspark
         "model": draft_name,
         "num_speculative_tokens": 15,
     },
@@ -1132,6 +1132,12 @@ DATASETS = {
 }
 
 
+# ---- 我们的 gsm8k.jsonl 只有 turns 字段（上游默认 source=("question",) → row["question"] KeyError）；
+#      且 boxed 后缀已经内置在 turns 文本里，所以去掉 suffix（否则会追加两遍）----
+DATASETS["gsm8k"]["source"] = ("turns",)
+DATASETS["gsm8k"].pop("suffix", None)
+
+
 def dataset_spec() -> dict:
     spec = DATASETS.get(dataset_name)
     if spec is None:
@@ -1413,42 +1419,6 @@ def main():
     if profile_out is not None:
         print(f"Profiler traces: {profile_out}")
 
-
-
-# =====================================================================
-# 最小可运行改动（不做任何口径对齐，其余全部保持上游默认）
-# =====================================================================
-# ---- 必须改：否则直接报错 / 跑不动 ----
-model_name = "/hpfs/huawei/lzx/weights/xingchen4/29b_12.05T_wodsa_id20_s3_256k_8_260903_1000_final_hf"
-draft_name = "/hpfs/huawei-2607/shangxt/Telecom-29B/open_perfect_80w_no_thinking_full_vocab_1014_32_96_b15/checkpoints/checkpoint_best"
-# 上游默认 method="dflash"（配 Qwen3-8B-DFlash）；我们的草稿是 dspark
-llm_kwargs["speculative_config"] = {
-    "method": "dspark",
-    "model": draft_name,
-    "num_speculative_tokens": 15,     # 与上游一致
-}
-# 上游默认 tensor_parallel_size=1（Qwen3-8B）；29B 单卡放不下，硬件必需改成 4
-llm_kwargs["tensor_parallel_size"] = 4
-
-dataset_path = "/hpfs/huawei-2607/shangxt/evaldata"     # 上游默认 /home/datasets
-results_dir = "/hpfs/yfb/runs/tmp/vllm-tools-29b"       # 上游默认 /home/results（不可写）
-score_accuracy = False     # 我们的行没有 answer 字段，gsm8k_gold() 会 KeyError
-
-# 我们的 gsm8k.jsonl 只有 turns 字段（上游默认 source=("question",) → row["question"] KeyError）；
-# 且 boxed 后缀已经内置在 turns 文本里，所以去掉 suffix（否则会追加两遍）
-DATASETS["gsm8k"]["source"] = ("turns",)
-DATASETS["gsm8k"].pop("suffix", None)
-
-# ---- 以下全部保持上游默认，仅列出来说明 ----
-#   dataset_name = "gsm8k"        num_prompts = 100
-#   max_num_seqs = 16             max_model_len = 2048      max_num_batched_tokens = 16*1024
-#   gpu_memory_utilization = 0.95 enable_prefix_caching = False
-#   enforce_eager = True          cudagraph_capture_sizes = [16]
-#   seed = 42                     enable_deterministic = True（strict4，4 个变量）
-#   generation_config.chat_template.enable_thinking = False
-#   max_in_flight = 16            num_warmup_prompts = 16（仅 enable_profiling 时生效，普通评测不预热）
-#   sampling: temperature=0, top_p=1, top_k=0, max_tokens=2048
-#   p_i 精度 round(rate, 2)
 
 if __name__ == "__main__":
     import multiprocessing as mp
