@@ -16,11 +16,12 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-196608}"   # 192k；285B BF16 16卡下 256k KV c
 TREE_SPEC="${TREE_SPEC:-0}"                # 服务器2 vllm 不支持 tree_spec_config
 
 D285="${D285:-/path/to/drafts/285b-swa-think}"
+DRAFT_TAG="${DRAFT_TAG:-285b}"          # 换草稿时一起改，避免结果目录/CSV 里的 draft 列撞名
 
 online_run_tasks <<TASKS
 # 草稿标签|草稿路径|数据集|条数|think
-285b|$D285|data_en_prompt|59|true
-285b|$D285|data_en_prompt|59|false
-285b|$D285|data_zh_prompt|101|true
-285b|$D285|data_zh_prompt|101|false
+${DRAFT_TAG}|$D285|data_en_prompt|59|true
+${DRAFT_TAG}|$D285|data_en_prompt|59|false
+${DRAFT_TAG}|$D285|data_zh_prompt|101|true
+${DRAFT_TAG}|$D285|data_zh_prompt|101|false
 TASKS
