@@ -157,6 +157,29 @@ pid_identity() {
   ps -p "$pid" -o args= 2>/dev/null | cut -c1-120 || echo "(unreadable)"
 }
 
+# 兜底清理：PID 文件不可靠时（记的是包装进程 / PID 被复用 / TERM 后进程换了身份
+# 导致没敢 kill -9），按命令行把「我们这个端口的 vllm serve」和 NPU 上的 VLLMWorker 清掉。
+# 历史上多次出现 stop 报 "already gone" 或 "skipping kill -9"，结果残留进程占着卡，
+# 让下一次 start 的 preflight 直接失败。
+sweep_leftover_vllm() {
+  local pid args
+  for pid in $(pgrep -f "vllm serve" 2>/dev/null || true); do
+    args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+    [[ -n "$args" ]] || continue
+    [[ "$args" == *"--port ${PORT}"* || "$args" == *"--port=${PORT}"* ]] || continue
+    echo "[STOP] 兜底清理残留 vllm serve (pid=$pid, port=$PORT)"
+    kill -9 "$pid" 2>/dev/null || true
+  done
+  if command -v npu-smi >/dev/null 2>&1; then
+    # 父进程被杀后 worker 通常会跟着退；D 状态的要单独杀（awk 第 3 列是 Process id）
+    npu-smi info 2>/dev/null | awk -F'|' '/VLLMWorker/{gsub(/ /,"",$3); print $3}' | sort -un | while read -r pid; do
+      [[ -n "$pid" ]] || continue
+      echo "[STOP] 兜底清理 VLLMWorker (pid=$pid)"
+      kill -9 "$pid" 2>/dev/null || true
+    done
+  fi
+}
+
 # Read the real log path for this run (fall back to the current timestamp name).
 resolve_log() {
   if [[ -f "$LOG_PTR" ]]; then cat "$LOG_PTR"; else echo "$LOG_FILE"; fi
@@ -329,6 +352,11 @@ start() {
 }
 
 stop() {
+  stop_by_pidfile || true
+  sweep_leftover_vllm
+}
+
+stop_by_pidfile() {
   [[ -f "$PID_FILE" ]] || { echo "no PID file; service probably not started"; return 0; }
   local pid; pid="$(cat "$PID_FILE")"
 

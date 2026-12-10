@@ -99,6 +99,18 @@ online_stop() {
   echo "==== $(date '+%F %T') 停止服务 ===="
   bash "$START_SH" stop || true
   sleep "${STOP_WAIT:-15}"
+  # 确认没有残留：残留的 vllm 会让下一次 online_start 的 preflight 直接失败
+  # （历史上 stop 报 "already gone" / "skipping kill -9" 后确实留过进程）。
+  local left
+  left="$(pgrep -f "vllm serve" 2>/dev/null | wc -l | tr -d ' ')"
+  if [[ "$left" != "0" ]]; then
+    echo "  [warn] 停止后仍有 ${left} 个 vllm serve 进程，强制清理"
+    pkill -9 -f "vllm serve" 2>/dev/null || true
+    if command -v npu-smi >/dev/null 2>&1; then
+      npu-smi info 2>/dev/null | awk -F'|' '/VLLMWorker/{gsub(/ /,"",$3); print $3}' | sort -un | xargs -r kill -9 2>/dev/null || true
+    fi
+    sleep 5
+  fi
 }
 
 # ---------------- 预热 ----------------
