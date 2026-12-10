@@ -107,12 +107,16 @@ def usable(path):
         return False, 0
 
 
-if os.path.exists(out):
+# 每次都重新生成：转换只要几百行，但"复用"无法区分新旧 prompt 内容
+# （旧文件有 prompt 字段却装着降级的 {"turns": ...}，复用会悄悄跑回老口径）。
+if os.path.exists(out) and os.environ.get("REUSE_ONLINE_DS") == "1":
     ok, n = usable(out)
     if ok:
-        print(f"[ds] 复用已有数据集 {out}（{n} 条，含 prompt 字段）")
+        print(f"[ds] REUSE_ONLINE_DS=1 → 复用已有数据集 {out}（{n} 条）")
         sys.exit(0)
     print(f"[ds] {out} 存在但不可用（空文件或缺 prompt 字段）→ 重新生成")
+elif os.path.exists(out):
+    print(f"[ds] {out} 已存在 → 覆盖重写（确保用当前 prompt 口径）")
 
 rows = [json.loads(l) for l in open(src, encoding="utf-8") if l.strip()]
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(out) or ".", suffix=".tmp")
