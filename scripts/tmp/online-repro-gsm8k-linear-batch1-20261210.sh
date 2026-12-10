@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# 在线复现：dspark(线性) × gsm8k 500 × batch=1，期望 AL = 7.291
+#
+# 7.291 的出处 = data-summary/magetree-experiment.md 的**离线**口径：
+#   TP=4、batch=1（max_num_seqs=1）、max_model_len=131072、prefix caching **开**、
+#   DETERMINISM=legacy、num_spec=15、b15 草稿、max_tokens=2048、think=true、warmup=16
+# 本脚本把这套口径搬到在线（vllm serve + evaluate.py/guidellm），唯一变量是「在线 vs 离线」。
+#
+# 前置：在线评测用 --data-column-mapper '{"text_column":"prompt"}'，需要带 prompt 字段的数据集；
+#       evaldata/gsm8k.jsonl 是 question/answer → 脚本会自动转换前 500 条到
+#       ${DATASET_DIR}/gsm8k.jsonl（已存在则不覆盖，只校验字段）。
+#
+# 用法：
+#   DSH_ENV=env/server1.env bash scripts/tmp/online-repro-gsm8k-linear-batch1-20261210.sh bg
+#   DRY_RUN=1 DSH_ENV=env/server1.env bash scripts/tmp/online-repro-gsm8k-linear-batch1-20261210.sh
+set -euo pipefail
+
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+source "$(dirname "$SELF")/../lib/online_core.sh"
+core_bg online_repro_gsm8k_linear_batch1 "$@"
+
+# ---- 对齐离线口径（env/server1.env 会给 TP=16/NUM_SPEC=7/MAX_MODEL_LEN=262144/prefix 关，
+#      所以这几个必须硬覆盖；common.sh 只补未设置变量，命令行显式传的值优先）----
+TP=4
+NUM_SPEC=15                              # 必须等于 b15 草稿 config.json 的 block_size
+MAX_MODEL_LEN=131072
+ENABLE_PREFIX_CACHING=1                  # 历史口径是开
+DETERMINISM=legacy                       # 仅 HCCL_DETERMINISTIC=strict
+
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-1}"
+MAX_CONCURRENCY="${MAX_CONCURRENCY:-1}"
+WARMUP_MODE="${WARMUP_MODE:-eval}"
+WARMUP_DATASET="${WARMUP_DATASET:-gsm8k}"
+WARMUP_N="${WARMUP_N:-16}"               # 对齐离线 warmup=16
+REPEAT="${REPEAT:-2}"                    # 2 遍独立重启，验证可复现
+PER_TASK_RESTART="${PER_TASK_RESTART:-1}"
+
+DRAFT_TAG="${DRAFT_TAG:-b15}"
+B15="${B15:-/hpfs/huawei-2607/shangxt/Telecom-29B/open_perfect_80w_no_thinking_full_vocab_1014_32_96_b15/checkpoints/checkpoint_best}"
+
+# ---- 数据集：离线 gsm8k(question/answer) → 在线需要 prompt 字段 ----
+OFFLINE_DS="${OFFLINE_DS:-/hpfs/huawei-2607/shangxt/evaldata/gsm8k.jsonl}"
+ONLINE_DS="${DATASET_DIR:-/hpfs/yfb/datasets}/gsm8k.jsonl"
+if [[ ! -f "$ONLINE_DS" ]]; then
+  python3 - "$OFFLINE_DS" "$ONLINE_DS" <<'PY'
+import json, sys
+src, out = sys.argv[1], sys.argv[2]
+rows = [json.loads(l) for l in open(src, encoding="utf-8") if l.strip()]
+with open(out, "w", encoding="utf-8") as f:
+    for r in rows[:500]:
+        p = r.get("prompt") or r.get("question") or r.get("problem") or r.get("instruction") or r.get("text")
+        if not p:
+            raise SystemExit(f"[ds] 源文件缺少可用字段: {list(r)}")
+        f.write(json.dumps({"prompt": p}, ensure_ascii=False) + "\n")
+print(f"[ds] {src}（{len(rows)} 行，字段 {list(rows[0])}）-> {out}（前 500 条，仅 prompt 字段）")
+PY
+else
+  python3 - "$ONLINE_DS" <<'PY'
+import json, sys
+p = sys.argv[1]
+first = json.loads(open(p, encoding="utf-8").readline())
+if "prompt" not in first:
+    raise SystemExit(f"[ds] {p} 已存在但没有 prompt 字段（字段 {list(first)}）—— 请删除后重跑，或换 DATASET_DIR")
+print(f"[ds] 复用已有数据集 {p}（字段 {list(first)}）")
+PY
+fi
+
+online_run_tasks <<TASKS
+# 草稿标签|草稿路径|数据集|条数|think
+${DRAFT_TAG}|$B15|gsm8k|500|true
+TASKS
