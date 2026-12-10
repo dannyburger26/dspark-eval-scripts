@@ -38,12 +38,11 @@ PER_TASK_RESTART="${PER_TASK_RESTART:-1}"
 DRAFT_TAG="${DRAFT_TAG:-b15}"
 B15="${B15:-/hpfs/huawei-2607/shangxt/Telecom-29B/open_perfect_80w_no_thinking_full_vocab_1014_32_96_b15/checkpoints/checkpoint_best}"
 
-# ---- 数据集：离线 gsm8k(question/answer) → 在线需要 prompt 字段 ----
+# ---- 数据集：离线 gsm8k（只有 turns 字段）→ 在线需要 prompt 字段 ----
 OFFLINE_DS="${OFFLINE_DS:-/hpfs/huawei-2607/shangxt/evaldata/gsm8k.jsonl}"
 ONLINE_DS="${DATASET_DIR:-/hpfs/yfb/datasets}/gsm8k.jsonl"
-if [[ ! -f "$ONLINE_DS" ]]; then
-  python3 - "$OFFLINE_DS" "$ONLINE_DS" <<'PY'
-import json, sys
+python3 - "$OFFLINE_DS" "$ONLINE_DS" <<'PY'
+import json, os, sys, tempfile
 src, out = sys.argv[1], sys.argv[2]
 
 
@@ -56,24 +55,39 @@ def extract(row):
     return json.dumps(row, ensure_ascii=False)      # gsm8k 只有 turns 字段 → 走这条回退
 
 
+def usable(path):
+    """已存在、且每一行都有 prompt 字段才算可用（上次失败可能留下空文件/半截文件）。"""
+    try:
+        n = 0
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                if "prompt" not in json.loads(line):
+                    return False, n
+                n += 1
+        return n > 0, n
+    except Exception:
+        return False, 0
+
+
+if os.path.exists(out):
+    ok, n = usable(out)
+    if ok:
+        print(f"[ds] 复用已有数据集 {out}（{n} 条，含 prompt 字段）")
+        sys.exit(0)
+    print(f"[ds] {out} 存在但不可用（空文件或缺 prompt 字段）→ 重新生成")
+
 rows = [json.loads(l) for l in open(src, encoding="utf-8") if l.strip()]
-with open(out, "w", encoding="utf-8") as f:
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(out) or ".", suffix=".tmp")
+with os.fdopen(fd, "w", encoding="utf-8") as f:
     for r in rows[:500]:
         f.write(json.dumps({"prompt": extract(r)}, ensure_ascii=False) + "\n")
+os.replace(tmp, out)          # 原子替换：中途失败不会留下空/半截文件
 first = extract(rows[0])
 print(f"[ds] {src}（{len(rows)} 行，字段 {list(rows[0])}）-> {out}（前 500 条，仅 prompt 字段）")
 print(f"[ds] 首条 prompt 前 160 字符: {first[:160]}")
 PY
-else
-  python3 - "$ONLINE_DS" <<'PY'
-import json, sys
-p = sys.argv[1]
-first = json.loads(open(p, encoding="utf-8").readline())
-if "prompt" not in first:
-    raise SystemExit(f"[ds] {p} 已存在但没有 prompt 字段（字段 {list(first)}）—— 请删除后重跑，或换 DATASET_DIR")
-print(f"[ds] 复用已有数据集 {p}（字段 {list(first)}）")
-PY
-fi
 
 online_run_tasks <<TASKS
 # 草稿标签|草稿路径|数据集|条数|think
