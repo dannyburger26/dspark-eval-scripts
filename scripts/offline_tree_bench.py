@@ -175,13 +175,36 @@ _BOXED_SUFFIX = "\nPlease reason step by step, and put your final answer within 
 # =====================================================================
 # 通用 prompt 提取（支持多种数据集字段）
 # =====================================================================
+PROMPT_FIELD = os.environ.get("PROMPT_FIELD", "").strip()   # 显式指定取哪个字段；turns 会按单轮解析
+
+
+def _render_turns(v) -> str:
+    """turns 字段：单元素字符串列表（gsm8k 等）→ 直接取该字符串；其余保持原行为。"""
+    if isinstance(v, list) and len(v) == 1:
+        if isinstance(v[0], str):
+            return v[0]
+        if isinstance(v[0], dict):
+            c = v[0].get("content") or v[0].get("text")
+            if c:
+                return str(c)
+    return json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v)
+
+
 def _extract_prompt(row: dict) -> str:
+    if PROMPT_FIELD:
+        if PROMPT_FIELD not in row:
+            raise SystemExit(f"PROMPT_FIELD={PROMPT_FIELD} 但该行没有这个字段: {list(row)}")
+        v = row[PROMPT_FIELD]
+        return _render_turns(v) if PROMPT_FIELD == "turns" else (
+            json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v))
     for key in ("prompt", "question", "problem", "instruction", "input", "text"):
         if key in row and row[key]:
             v = row[key]
             if isinstance(v, list):  # mt-bench turns 等
                 return json.dumps(v, ensure_ascii=False)
             return str(v)
+    # 回退：整行 JSON。注意 gsm8k 这类只有 turns 字段的数据集会走到这里，
+    # 喂给模型的是 {"turns": [...]} 而不是题目本身 —— 想要真实题目请设 PROMPT_FIELD=turns。
     return json.dumps(row, ensure_ascii=False)
 
 
@@ -673,6 +696,8 @@ def _run_bench(llm) -> int:
         prompts.append(p)
 
     print(f"数据集: {DATASET_PATH} ({len(prompts)} 题)")
+    print(f"prompt 来源: {PROMPT_FIELD or '自动（已知字段 → 否则回退 json.dumps(row)）'}")
+    print(f"首条 prompt 前 120 字符: {questions[0][:120]!r}")
     # KV 需求：batch × (最长输入 + max_tokens)，用来和日志里的 GPU KV cache size 对比
     try:
         enc = tokenizer(prompts, add_special_tokens=False)

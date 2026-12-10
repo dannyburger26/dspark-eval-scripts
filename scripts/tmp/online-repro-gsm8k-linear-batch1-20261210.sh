@@ -46,8 +46,28 @@ import json, os, sys, tempfile
 src, out = sys.argv[1], sys.argv[2]
 
 
+PROMPT_FIELD = os.environ.get("PROMPT_FIELD", "").strip()   # 与离线 bench 同名同义
+
+
+def render_turns(v):
+    if isinstance(v, list) and len(v) == 1:
+        if isinstance(v[0], str):
+            return v[0]
+        if isinstance(v[0], dict):
+            c = v[0].get("content") or v[0].get("text")
+            if c:
+                return str(c)
+    return json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v)
+
+
 def extract(row):
     """与 offline_tree_bench.py 的 _extract_prompt 完全一致（否则 prompt 文本不同，AL 不可比）。"""
+    if PROMPT_FIELD:
+        if PROMPT_FIELD not in row:
+            raise SystemExit(f"PROMPT_FIELD={PROMPT_FIELD} 但该行没有这个字段: {list(row)}")
+        v = row[PROMPT_FIELD]
+        return render_turns(v) if PROMPT_FIELD == "turns" else (
+            json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v))
     for key in ("prompt", "question", "problem", "instruction", "input", "text"):
         if key in row and row[key]:
             v = row[key]
