@@ -64,6 +64,8 @@ dataset_path = "/hpfs/huawei-2607/shangxt/evaldata"   # 上游默认 /home/datas
 score_accuracy = False   # 我们的行没有 answer 字段，gsm8k_gold() 会 KeyError
 results_dir = "/hpfs/yfb/runs/tmp/vllm-tools-29b"   # 上游默认 /home/results（不可写）
 num_prompts = 100
+# 临时切换用：VLLM_TOOLS_NUM_PROMPTS（不设则保持上游默认 100）
+num_prompts = int(os.environ.get("VLLM_TOOLS_NUM_PROMPTS", "100"))
 
 model_name = "/hpfs/huawei/lzx/weights/xingchen4/29b_12.05T_wodsa_id20_s3_256k_8_260903_1000_final_hf"   # 上游默认 Qwen3-8B
 draft_name = "/hpfs/huawei-2607/shangxt/Telecom-29B/open_perfect_80w_no_thinking_full_vocab_1014_32_96_b15/checkpoints/checkpoint_best"   # 上游默认 Qwen3-8B-DFlash-b16；我们用 b15（block_size=15）
@@ -107,6 +109,9 @@ llm_kwargs = dict(
     async_scheduling=False,
     seed=42,
 )
+# 临时切换用：VLLM_TOOLS_MAX_MODEL_LEN（不设则保持上游默认 2048）
+llm_kwargs["max_model_len"] = int(os.environ.get("VLLM_TOOLS_MAX_MODEL_LEN", "2048"))
+
 generation_config = {
     "sampling": {
         "temperature": 0.0,
