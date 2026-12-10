@@ -45,14 +45,24 @@ if [[ ! -f "$ONLINE_DS" ]]; then
   python3 - "$OFFLINE_DS" "$ONLINE_DS" <<'PY'
 import json, sys
 src, out = sys.argv[1], sys.argv[2]
+
+
+def extract(row):
+    """与 offline_tree_bench.py 的 _extract_prompt 完全一致（否则 prompt 文本不同，AL 不可比）。"""
+    for key in ("prompt", "question", "problem", "instruction", "input", "text"):
+        if key in row and row[key]:
+            v = row[key]
+            return json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v)
+    return json.dumps(row, ensure_ascii=False)      # gsm8k 只有 turns 字段 → 走这条回退
+
+
 rows = [json.loads(l) for l in open(src, encoding="utf-8") if l.strip()]
 with open(out, "w", encoding="utf-8") as f:
     for r in rows[:500]:
-        p = r.get("prompt") or r.get("question") or r.get("problem") or r.get("instruction") or r.get("text")
-        if not p:
-            raise SystemExit(f"[ds] 源文件缺少可用字段: {list(r)}")
-        f.write(json.dumps({"prompt": p}, ensure_ascii=False) + "\n")
+        f.write(json.dumps({"prompt": extract(r)}, ensure_ascii=False) + "\n")
+first = extract(rows[0])
 print(f"[ds] {src}（{len(rows)} 行，字段 {list(rows[0])}）-> {out}（前 500 条，仅 prompt 字段）")
+print(f"[ds] 首条 prompt 前 160 字符: {first[:160]}")
 PY
 else
   python3 - "$ONLINE_DS" <<'PY'
