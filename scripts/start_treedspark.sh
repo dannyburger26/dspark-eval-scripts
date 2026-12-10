@@ -126,10 +126,11 @@ RUN_TAG="${RUN_TAG:-treedspark}"
 LOG_DIR="${LOG_DIR:-${WORK_ROOT}/logs/treedspark}"
 TS="$(date +%m%d-%H%M%S)"
 LOG_FILE="${LOG_DIR}/test-${TS}-${RUN_TAG}.txt"
-PID_FILE=".vllm-${PORT}.pid"
+# 绝对路径：相对路径依赖调用方的 CWD，exp 脚本换个目录跑就会 "no PID file" → stop 杀不掉服务
+PID_FILE="${WORK_ROOT}/.vllm-${PORT}.pid"
 # LOG_FILE is timestamped and recomputed on every run, so persist the real log
 # path; otherwise log/status would tail a non-existent file.
-LOG_PTR=".vllm-${PORT}.logpath"
+LOG_PTR="${WORK_ROOT}/.vllm-${PORT}.logpath"
 # Refuse to start if another vllm job is already running (avoid stealing NPU and
 # OOM-ing their task). Override with ALLOW_SHARED_NPU=1.
 ALLOW_SHARED_NPU="${ALLOW_SHARED_NPU:-0}"
