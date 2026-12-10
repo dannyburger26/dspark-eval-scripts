@@ -38,13 +38,17 @@ npu_busy() {
 }
 
 force_release() {
-  echo "[pool] 强制释放：stop + 强杀 vllm / VLLMWorker"
+  # ⚠️ 不做全局 pkill / npu-smi 清 worker：同机别的容器也在跑 vllm，会误杀。
+  echo "[pool] 疑似残留（只报告，不杀）："
   bash "$REPO_ROOT/scripts/start_treedspark.sh" stop 2>/dev/null || true
-  pkill -9 -f vllm 2>/dev/null || true
-  pkill -9 -f VLLMWorker 2>/dev/null || true
-  if command -v npu-smi >/dev/null 2>&1; then
-    npu-smi info 2>/dev/null | awk -F'|' '/VLLMWorker/{gsub(/ /,"",$3); print $3}' | sort -un | xargs -r kill -9 2>/dev/null || true
-  fi
+  echo "[pool] 若确认候选都是自己的服务：SWEEP_LEFTOVER=kill bash scripts/start_treedspark.sh stop"
+}
+
+# 递归杀掉某个 PID 的整棵进程树（只动它自己的后代，不碰别人的）
+kill_tree() {
+  local p="$1" c
+  for c in $(pgrep -P "$p" 2>/dev/null || true); do kill_tree "$c"; done
+  kill -9 "$p" 2>/dev/null || true
 }
 
 wait_free() {
@@ -108,17 +112,11 @@ abort_task() {
   base="$(basename "$f" .task)"
   pid="$(cat "$POOL_DIR/running/$base.pid" 2>/dev/null || true)"
   echo "[pool] 中止 $base (pid=${pid:-未知})"
-  [[ -n "$pid" ]] && kill -TERM "$pid" 2>/dev/null
-  sleep 3
-  # 实验脚本会带起 evaluate.py / vllm，一并清掉；daemon 随后会等 NPU 释放再取下一个
-  pkill -f "scripts/evaluate/evaluate.py" 2>/dev/null || true
+  # 只杀这个任务自己的进程树（含它起的 exp 脚本 / vllm），绝不用全局 pkill
+  [[ -n "$pid" ]] && { kill -TERM "$pid" 2>/dev/null || true; sleep 3; kill_tree "$pid"; }
   bash "$REPO_ROOT/scripts/start_treedspark.sh" stop 2>/dev/null || true
-  pkill -9 -f vllm 2>/dev/null || true
-  pkill -9 -f VLLMWorker 2>/dev/null || true
-  if command -v npu-smi >/dev/null 2>&1; then
-    npu-smi info 2>/dev/null | awk -F'|' '/VLLMWorker/{gsub(/ /,"",$3); print $3}' | sort -un | xargs -r kill -9 2>/dev/null || true
-  fi
-  echo "[pool] 已中止 ${base}（会被记为 failed，daemon 继续跑下一个）"
+  echo "[pool] 已中止 $base（会被记为 failed，daemon 继续跑下一个）"
+  echo "[pool] 若仍有自己的 vllm 残留：SWEEP_LEFTOVER=kill bash scripts/start_treedspark.sh stop"
 }
 
 show_status() {

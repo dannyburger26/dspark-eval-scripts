@@ -99,17 +99,13 @@ online_stop() {
   echo "==== $(date '+%F %T') 停止服务 ===="
   bash "$START_SH" stop || true
   sleep "${STOP_WAIT:-15}"
-  # 确认没有残留：残留的 vllm 会让下一次 online_start 的 preflight 直接失败
-  # （历史上 stop 报 "already gone" / "skipping kill -9" 后确实留过进程）。
+  # 只检查、不强杀：这台机器上可能有别的容器/任务也在跑 vllm，按名字 pkill 会误杀别人的服务。
   local left
   left="$(pgrep -f "vllm serve" 2>/dev/null | wc -l | tr -d ' ')"
   if [[ "$left" != "0" ]]; then
-    echo "  [warn] 停止后仍有 ${left} 个 vllm serve 进程，强制清理"
-    pkill -9 -f "vllm serve" 2>/dev/null || true
-    if command -v npu-smi >/dev/null 2>&1; then
-      npu-smi info 2>/dev/null | awk -F'|' '/VLLMWorker/{gsub(/ /,"",$3); print $3}' | sort -un | xargs -r kill -9 2>/dev/null || true
-    fi
-    sleep 5
+    echo "  [warn] 停止后机器上仍有 ${left} 个 vllm serve 进程（可能属于别的容器/任务，本脚本不会动它们）："
+    pgrep -af "vllm serve" 2>/dev/null | cut -c1-150 | sed 's/^/         /'
+    echo "         确认都是自己的残留后：SWEEP_LEFTOVER=kill bash scripts/start_treedspark.sh stop"
   fi
 }
 

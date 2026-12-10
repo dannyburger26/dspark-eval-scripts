@@ -157,26 +157,29 @@ pid_identity() {
   ps -p "$pid" -o args= 2>/dev/null | cut -c1-120 || echo "(unreadable)"
 }
 
-# 兜底清理：PID 文件不可靠时（记的是包装进程 / PID 被复用 / TERM 后进程换了身份
-# 导致没敢 kill -9），按命令行把「我们这个端口的 vllm serve」和 NPU 上的 VLLMWorker 清掉。
-# 历史上多次出现 stop 报 "already gone" 或 "skipping kill -9"，结果残留进程占着卡，
-# 让下一次 start 的 preflight 直接失败。
+# 兜底检查：PID 文件不可靠时（记的是包装进程 / PID 被复用 / TERM 后进程换了身份
+# 导致没敢 kill -9），按「端口 + 主模型」列出疑似残留。
+# ⚠️ 默认**只报告不杀**：同一台机器上别的容器/任务很可能也跑着同端口同模型的 vllm，
+#    历史上按端口/全局 pkill 误杀过别人的服务。确认候选都是自己的之后，
+#    再用 SWEEP_LEFTOVER=kill 才会真杀，且只杀匹配进程及其子进程（不用 npu-smi 全局扫）。
 sweep_leftover_vllm() {
-  local pid args
+  local mode="${SWEEP_LEFTOVER:-report}" pid args n=0
   for pid in $(pgrep -f "vllm serve" 2>/dev/null || true); do
     args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
     [[ -n "$args" ]] || continue
     [[ "$args" == *"--port ${PORT}"* || "$args" == *"--port=${PORT}"* ]] || continue
-    echo "[STOP] 兜底清理残留 vllm serve (pid=$pid, port=$PORT)"
-    kill -9 "$pid" 2>/dev/null || true
-  done
-  if command -v npu-smi >/dev/null 2>&1; then
-    # 父进程被杀后 worker 通常会跟着退；D 状态的要单独杀（awk 第 3 列是 Process id）
-    npu-smi info 2>/dev/null | awk -F'|' '/VLLMWorker/{gsub(/ /,"",$3); print $3}' | sort -un | while read -r pid; do
-      [[ -n "$pid" ]] || continue
-      echo "[STOP] 兜底清理 VLLMWorker (pid=$pid)"
+    [[ "$args" == *"$MODEL_PATH"* ]] || continue
+    n=$((n + 1))
+    if [[ "$mode" == "kill" ]]; then
+      echo "[STOP] 清理残留 vllm serve (pid=$pid) 及其子进程"
       kill -9 "$pid" 2>/dev/null || true
-    done
+      pkill -9 -P "$pid" 2>/dev/null || true
+    else
+      echo "[STOP] 疑似残留 vllm serve (pid=$pid): $(pid_identity "$pid" | cut -c1-110)"
+    fi
+  done
+  if [[ "$mode" != "kill" && $n -gt 0 ]]; then
+    echo "[STOP] 共 $n 个候选。确认都是你自己的服务后再跑：SWEEP_LEFTOVER=kill bash $0 stop"
   fi
 }
 

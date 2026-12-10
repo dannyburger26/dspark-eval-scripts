@@ -31,3 +31,15 @@ bash scripts/exp/online_mlperf100_2drafts_c16.sh bg
 - 跑之前确认草稿 `config.json` 的 `block_size` == `NUM_SPEC`（默认 7）。
 - 启动后用 `bash scripts/tmp/run-card-20261208.sh exp/<编号>` 打印 启动命令/PID/日志/tail，贴进本地笔记。
 - 续跑要带 `RUN_ID=<原编号>`，否则会新建 run 目录全部重跑。
+
+## 杀进程：只杀自己的，绝不全局 pkill
+
+同一台机器上可能有**别的容器/任务**也在跑 vllm（历史上按名字/端口 pkill 误杀过别人的服务）。
+
+- **禁止**：`pkill -9 -f vllm`、`pkill -9 -f VLLMWorker`、`npu-smi … | xargs kill -9` 这类全局杀法；
+  给用户的清理命令也不能是全局的。
+- **允许**：按明确 PID 杀（`kill -9 <PID>`）及其子进程（`pkill -9 -P <PID>`）；
+  `bash scripts/start_treedspark.sh stop`（按 PID 文件 + 端口/模型校验）。
+- 兜底清理**默认只报告**：`stop` 会列出疑似残留（端口 + 主模型都匹配）；
+  确认候选都是自己的之后，才用 `SWEEP_LEFTOVER=kill bash scripts/start_treedspark.sh stop` 真杀。
+- `online_stop()` 只检查并警告，**不会**自动强杀。

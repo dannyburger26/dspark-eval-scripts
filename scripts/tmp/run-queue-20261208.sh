@@ -27,13 +27,11 @@ npu_busy() {
 }
 
 force_release() {
-  echo "[queue] 尝试强制释放：stop + 强杀 vllm / VLLMWorker"
+  # ⚠️ 不做全局 pkill / npu-smi 清 worker：同机别的容器也在跑 vllm，会误杀。
+  #    只按「端口 + 主模型」列出候选；确认都是自己的再显式开 SWEEP_LEFTOVER=kill。
+  echo "[queue] 疑似残留（只报告，不杀）："
   bash "$REPO_ROOT/scripts/start_treedspark.sh" stop 2>/dev/null || true
-  pkill -9 -f vllm 2>/dev/null || true
-  pkill -9 -f VLLMWorker 2>/dev/null || true
-  if command -v npu-smi >/dev/null 2>&1; then
-    npu-smi info 2>/dev/null | awk -F'|' '/VLLMWorker/{gsub(/ /,"",$3); print $3}' | sort -un | xargs -r kill -9 2>/dev/null || true
-  fi
+  echo "[queue] 若确认候选都是自己的服务：SWEEP_LEFTOVER=kill bash scripts/start_treedspark.sh stop"
 }
 
 wait_free() {
