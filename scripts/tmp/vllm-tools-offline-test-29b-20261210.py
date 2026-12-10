@@ -115,9 +115,13 @@ generation_config = {
         "max_tokens": 2048,
     },
     "chat_template": {
-        "enable_thinking": False,
+        "enable_thinking": False,   # 上游默认
     },
 }
+# 临时切换用：VLLM_TOOLS_THINK=true|false（不设则保持上游默认 False）
+generation_config["chat_template"]["enable_thinking"] = (
+    os.environ.get("VLLM_TOOLS_THINK", "false").strip().lower() in ("1", "true", "yes")
+)
 
 enable_profiling = False
 profiler_dir = os.path.join(results_dir, "profile")
