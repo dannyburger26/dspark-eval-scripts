@@ -1135,6 +1135,7 @@ DATASETS = {
 # ---- 我们的 gsm8k.jsonl 只有 turns 字段（上游默认 source=("question",) → row["question"] KeyError）；
 #      且 boxed 后缀已经内置在 turns 文本里，所以去掉 suffix（否则会追加两遍）----
 DATASETS["gsm8k"]["source"] = ("turns",)
+DATASETS["gsm8k"]["first"] = True        # 必须：否则 _row_text 直接返回 row["turns"]（list），拼接会 TypeError
 DATASETS["gsm8k"].pop("suffix", None)
 
 
