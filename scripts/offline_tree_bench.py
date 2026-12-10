@@ -175,19 +175,26 @@ _BOXED_SUFFIX = "\nPlease reason step by step, and put your final answer within 
 # =====================================================================
 # 通用 prompt 提取（支持多种数据集字段）
 # =====================================================================
-PROMPT_FIELD = os.environ.get("PROMPT_FIELD", "").strip()   # 显式指定取哪个字段；turns 会按单轮解析
+PROMPT_FIELD = os.environ.get("PROMPT_FIELD", "").strip()   # 显式指定取哪个字段；turns 会按轮次解析
+PROMPT_TURNS_MODE = os.environ.get("PROMPT_TURNS_MODE", "first").strip().lower()  # first | join | json
+
+
+def _turn_text(t) -> str:
+    if isinstance(t, dict):
+        return str(t.get("content") or t.get("text") or json.dumps(t, ensure_ascii=False))
+    return str(t)
 
 
 def _render_turns(v) -> str:
-    """turns 字段：单元素字符串列表（gsm8k 等）→ 直接取该字符串；其余保持原行为。"""
-    if isinstance(v, list) and len(v) == 1:
-        if isinstance(v[0], str):
-            return v[0]
-        if isinstance(v[0], dict):
-            c = v[0].get("content") or v[0].get("text")
-            if c:
-                return str(c)
-    return json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v)
+    """turns 字段 → prompt 文本。bench 每行只做一次 generate，所以多轮默认只取首轮。"""
+    if not isinstance(v, list) or not v:
+        return json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v)
+    if PROMPT_TURNS_MODE == "json":
+        return json.dumps(v, ensure_ascii=False)
+    parts = [_turn_text(t) for t in v]
+    if PROMPT_TURNS_MODE == "join" or len(parts) == 1:
+        return "\n".join(parts)
+    return parts[0]          # first：多轮只取首轮
 
 
 def _extract_prompt(row: dict) -> str:
@@ -696,8 +703,13 @@ def _run_bench(llm) -> int:
         prompts.append(p)
 
     print(f"数据集: {DATASET_PATH} ({len(prompts)} 题)")
-    print(f"prompt 来源: {PROMPT_FIELD or '自动（已知字段 → 否则回退 json.dumps(row)）'}")
+    print(f"prompt 来源: {PROMPT_FIELD or '自动（已知字段 → 否则回退 json.dumps(row)）'}"
+          + (f"  turns 模式={PROMPT_TURNS_MODE}" if PROMPT_FIELD == "turns" else ""))
     print(f"首条 prompt 前 120 字符: {questions[0][:120]!r}")
+    if PROMPT_FIELD == "turns":
+        multi = sum(1 for row in lines if isinstance(row.get("turns"), list) and len(row["turns"]) > 1)
+        if multi:
+            print(f"[warn] {multi}/{len(lines)} 行是多轮 turns（>1），PROMPT_TURNS_MODE={PROMPT_TURNS_MODE}")
     # KV 需求：batch × (最长输入 + max_tokens)，用来和日志里的 GPU KV cache size 对比
     try:
         enc = tokenizer(prompts, add_special_tokens=False)

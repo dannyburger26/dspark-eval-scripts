@@ -49,15 +49,24 @@ src, out = sys.argv[1], sys.argv[2]
 PROMPT_FIELD = os.environ.get("PROMPT_FIELD", "").strip()   # 与离线 bench 同名同义
 
 
+PROMPT_TURNS_MODE = os.environ.get("PROMPT_TURNS_MODE", "first").strip().lower()  # first | join | json
+
+
+def turn_text(x):
+    if isinstance(x, dict):
+        return str(x.get("content") or x.get("text") or json.dumps(x, ensure_ascii=False))
+    return str(x)
+
+
 def render_turns(v):
-    if isinstance(v, list) and len(v) == 1:
-        if isinstance(v[0], str):
-            return v[0]
-        if isinstance(v[0], dict):
-            c = v[0].get("content") or v[0].get("text")
-            if c:
-                return str(c)
-    return json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v)
+    if not isinstance(v, list) or not v:
+        return json.dumps(v, ensure_ascii=False) if isinstance(v, list) else str(v)
+    if PROMPT_TURNS_MODE == "json":
+        return json.dumps(v, ensure_ascii=False)
+    parts = [turn_text(x) for x in v]
+    if PROMPT_TURNS_MODE == "join" or len(parts) == 1:
+        return "\n".join(parts)
+    return parts[0]
 
 
 def extract(row):
