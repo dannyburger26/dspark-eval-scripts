@@ -25,20 +25,21 @@ WARMUP_MODE="${WARMUP_MODE:-eval}"         # evaluate.py 同数据集预热（�
 WARMUP_DATASET="${WARMUP_DATASET:-gsm8k}"
 
 D285="${D285:-/path/to/drafts/285b-swa-think}"
+DRAFT_TAG="${DRAFT_TAG:-285b}"          # 换草稿时一起改，避免结果目录/CSV 里的 draft 列撞名
 
 online_run_tasks <<TASKS
 # 草稿标签|草稿路径|数据集|条数|think
-285b|$D285|gsm8k|500|true
-285b|$D285|math500|500|true
-285b|$D285|aime25|30|true
-285b|$D285|humaneval|164|true
-285b|$D285|mbpp|256|true
-285b|$D285|livecodebench|500|true
-285b|$D285|mt-bench|80|true
-285b|$D285|alpaca|500|true
-285b|$D285|arena-hard-v2|500|true
-285b|$D285|coding|2000|true
-285b|$D285|reasoning|1000|true
-285b|$D285|writing|1000|true
-285b|$D285|tool_calling|1000|true
+${DRAFT_TAG}|$D285|gsm8k|500|true
+${DRAFT_TAG}|$D285|math500|500|true
+${DRAFT_TAG}|$D285|aime25|30|true
+${DRAFT_TAG}|$D285|humaneval|164|true
+${DRAFT_TAG}|$D285|mbpp|256|true
+${DRAFT_TAG}|$D285|livecodebench|500|true
+${DRAFT_TAG}|$D285|mt-bench|80|true
+${DRAFT_TAG}|$D285|alpaca|500|true
+${DRAFT_TAG}|$D285|arena-hard-v2|500|true
+${DRAFT_TAG}|$D285|coding|2000|true
+${DRAFT_TAG}|$D285|reasoning|1000|true
+${DRAFT_TAG}|$D285|writing|1000|true
+${DRAFT_TAG}|$D285|tool_calling|1000|true
 TASKS
