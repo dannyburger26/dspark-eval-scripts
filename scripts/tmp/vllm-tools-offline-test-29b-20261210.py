@@ -14,6 +14,13 @@
 
 import os
 
+# ---- 与我们 bench 相同的 dist-env 清理（必须在 import vllm 之前）----
+# 之前 TP=16 的任务会把 LOCAL_RANK/RANK/... 留成 "0,1,...,15" 这种多值串，
+# vLLM 的 envs.py 用 int() 解析会直接 ValueError。
+for _k in ("LOCAL_RANK", "RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT"):
+    os.environ.pop(_k, None)
+
+
 os.environ["ASCEND_RT_VISIBLE_DEVICES"] = "0,1,2,3,4,5,6,7"
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
