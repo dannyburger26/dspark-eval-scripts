@@ -64,11 +64,12 @@ echo "[ok] 已清理过期 master ip / rank 锁"
 start_engine() {  # start_engine <role> <node_type> <port> <engine_id> <pod>
   local role="$1" node_type="$2" port="$3" eid="$4" pod="$5"
   local start_sh shared launch_dir
-  if [[ "$node_type" == "pnode" ]]; then
-    start_sh="$P_START"; shared="$P_SHARED_DIR"; launch_dir="$P_LAUNCH_PY_DIR"
-  else
-    start_sh="$D_START"; shared="$D_SHARED_DIR"; launch_dir="$D_LAUNCH_PY_DIR"
-  fi
+  case "$node_type" in
+    pnode)  start_sh="$P_START";      shared="$P_SHARED_DIR";      launch_dir="$P_LAUNCH_PY_DIR" ;;
+    dnode)  start_sh="$D_START";      shared="$D_SHARED_DIR";      launch_dir="$D_LAUNCH_PY_DIR" ;;
+    dspark) start_sh="$DSPARK_START"; shared="$DSPARK_SHARED_DIR"; launch_dir="$DSPARK_LAUNCH_PY_DIR" ;;
+    *) echo "[ERR] 未知 node_type=$node_type"; return 1 ;;
+  esac
   if [[ -n "$(engine_ports "$pod" | tr -d '[:space:]')" ]]; then
     echo "[skip] $pod 上已有 vllm serve 在监听"
     return 0
@@ -78,16 +79,40 @@ start_engine() {  # start_engine <role> <node_type> <port> <engine_id> <pod>
   echo "[engine] $node_type/$role  pod=$pod  ip=$pod_ip  port=$port  engine_id=$eid  start=$start_sh"
   # ⚠️ kubectl exec 不会把宿主机的环境变量带进 pod，所以权重/投机层数/index share 等必须显式转发，
   #    否则模板只会用 pod_env.sh 里的默认值（之前 INDEX_SHARE_FOR_MTP_ITERATION=none 就是这样失效的）。
-  kexec "$pod" "source '$POD_ENV' && INDEXSHARE_DIR='$INDEXSHARE_DIR' SHARED_DIR='$shared' LAUNCH_PY_DIR='$launch_dir' LOCAL_IP='$pod_ip' NIC_NAME='${NIC_NAME:-}' MODEL_PATH='$MODEL_PATH' NUM_SPEC='$NUM_SPEC' NUM_SPECULATIVE_TOKENS='${NUM_SPECULATIVE_TOKENS:-$NUM_SPEC}' SERVED_MODEL_NAME='${SERVED_MODEL_NAME:-}' INDEX_SHARE_FOR_MTP_ITERATION='${INDEX_SHARE_FOR_MTP_ITERATION:-true}' MMC_LOCAL_CONFIG_PATH='${MMC_LOCAL_CONFIG_PATH:-}' CLEAN_LFK_CACHE='${CLEAN_LFK_CACHE:-0}' USE_FASTOKENS='${USE_FASTOKENS:-0}' REASONING_PARSER='${REASONING_PARSER:-xing4_0}' TOOL_CALL_PARSER='${TOOL_CALL_PARSER:-xing4_0}' CUDAGRAPH_MODE='${CUDAGRAPH_MODE:-none}' CUDAGRAPH_CAPTURE_SIZES='${CUDAGRAPH_CAPTURE_SIZES:-}' KV_TRANSFER='${KV_TRANSFER:-on}' ASYNC_SCHEDULING='${ASYNC_SCHEDULING:-1}' MAX_BATCHED_TOKENS='${MAX_BATCHED_TOKENS:-}' EXTRA_ADDITIONAL_CONFIG='${EXTRA_ADDITIONAL_CONFIG:-}' bash '$start_sh' $role $port $eid" \
+  kexec "$pod" "source '$POD_ENV' && INDEXSHARE_DIR='$INDEXSHARE_DIR' SHARED_DIR='$shared' LAUNCH_PY_DIR='$launch_dir' LOCAL_IP='$pod_ip' NIC_NAME='${NIC_NAME:-}' MODEL_PATH='$MODEL_PATH' NUM_SPEC='$NUM_SPEC' NUM_SPECULATIVE_TOKENS='${NUM_SPECULATIVE_TOKENS:-$NUM_SPEC}' SERVED_MODEL_NAME='${SERVED_MODEL_NAME:-}' INDEX_SHARE_FOR_MTP_ITERATION='${INDEX_SHARE_FOR_MTP_ITERATION:-true}' MMC_LOCAL_CONFIG_PATH='${MMC_LOCAL_CONFIG_PATH:-}' CLEAN_LFK_CACHE='${CLEAN_LFK_CACHE:-0}' USE_FASTOKENS='${USE_FASTOKENS:-0}' REASONING_PARSER='${REASONING_PARSER:-xing4_0}' TOOL_CALL_PARSER='${TOOL_CALL_PARSER:-xing4_0}' CUDAGRAPH_MODE='${CUDAGRAPH_MODE:-none}' CUDAGRAPH_CAPTURE_SIZES='${CUDAGRAPH_CAPTURE_SIZES:-}' KV_TRANSFER='${KV_TRANSFER:-on}' ASYNC_SCHEDULING='${ASYNC_SCHEDULING:-1}' MAX_BATCHED_TOKENS='${MAX_BATCHED_TOKENS:-}' EXTRA_ADDITIONAL_CONFIG='${EXTRA_ADDITIONAL_CONFIG:-}' MAIN_MODEL='${MAIN_MODEL:-}' DRAFT_MODEL='${DRAFT_MODEL:-}' MAX_MODEL_LEN='${MAX_MODEL_LEN:-}' MAX_NUM_SEQS='${MAX_NUM_SEQS:-}' MAX_BATCHED_TOKENS='${MAX_BATCHED_TOKENS:-}' GPU_MEM_UTIL='${GPU_MEM_UTIL:-}' TREE_SPEC='${TREE_SPEC:-}' SPEC_MODE='${SPEC_MODE:-}' BUDGET='${BUDGET:-}' TOPK='${TOPK:-}' BRANCH_KS='${BRANCH_KS:-}' ENABLE_PREFIX_CACHING='${ENABLE_PREFIX_CACHING:-}' ENABLE_PROFILER='${ENABLE_PROFILER:-}' DETERMINISM='${DETERMINISM:-}' ASD_ENABLE='${ASD_ENABLE:-}' TP_SIZE='${TP_SIZE:-}' DP_SIZE='${DP_SIZE:-}' DP_SIZE_LOCAL='${DP_SIZE_LOCAL:-}' bash '$start_sh' $role $port $eid" \
     || { echo "[ERR] 启动失败: $pod"; return 1; }
 }
 
-# ONLY=pnode|dnode|both（默认 both）；单侧模式不起 proxy，直接连该侧的 7100
+# ONLY=pnode|dnode|both|dspark（默认 both）；单侧 / dspark 模式不起 proxy，直接连该侧的 7100
 ONLY="${ONLY:-both}"
+
+if [[ "$ONLY" == "dspark" ]]; then
+  [[ -n "$MAIN_MODEL" ]]  || { echo "[ERR] ONLY=dspark 必须指定 MAIN_MODEL（285B 主模型权重路径）"; exit 1; }
+  [[ -n "$DRAFT_MODEL" ]] || { echo "[ERR] ONLY=dspark 必须指定 DRAFT_MODEL（dspark 草稿权重路径）"; exit 1; }
+  echo "模式     : ONLY=dspark（不带 KV 传输）  NUM_SPEC=${NUM_SPEC:-7}  TREE_SPEC=${TREE_SPEC:-0}  MAX_NUM_SEQS=${MAX_NUM_SEQS:-1}"
+  echo "主模型   : $MAIN_MODEL"
+  echo "草稿     : $DRAFT_MODEL"
+  mkdir -p "$DSPARK_SHARED_DIR" 2>/dev/null || true
+  kexec "$DSPARK_MASTER" "rm -f '$DSPARK_SHARED_DIR'/master*.ip '$DSPARK_SHARED_DIR'/*rank.lock_r* 2>/dev/null || true"
+  if ! start_engine master dspark "$DSPARK_PORT" "$DSPARK_ENGINE_ID" "$DSPARK_MASTER" \
+     || ! start_engine slave dspark "$DSPARK_PORT" "$DSPARK_ENGINE_ID" "$DSPARK_SLAVE"; then
+    echo "[cleanup] 启动失败，自动清理"
+    bash "$SELF_DIR/down.sh" || true
+    exit 1
+  fi
+  wait_engine_ports "$DSPARK_MASTER" "dspark" || exit 1
+  echo "==== 完成（dspark 模式，不起 proxy）===="
+  for p in "$DSPARK_MASTER" "$DSPARK_SLAVE"; do
+    echo "  http://$(pod_ip "$p"):${DSPARK_PORT}/v1/chat/completions"
+  done
+  echo "验证: curl -s --noproxy '*' http://<podIP>:${DSPARK_PORT}/v1/models | head -c 300"
+  exit 0
+fi
+
 run_p=1; run_d=1
 [[ "$ONLY" == "dnode" ]] && run_p=0
 [[ "$ONLY" == "pnode" ]] && run_d=0
-[[ "$run_p" == "1" || "$run_d" == "1" ]] || { echo "[ERR] ONLY 只能是 pnode / dnode / both"; exit 1; }
+[[ "$run_p" == "1" || "$run_d" == "1" ]] || { echo "[ERR] ONLY 只能是 pnode / dnode / both / dspark"; exit 1; }
 echo "模式     : ONLY=$ONLY  KV_TRANSFER=${KV_TRANSFER:-on}"
 
 ok=1

@@ -39,6 +39,18 @@ SELF_DIR_ENV="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENDOR_DIR="${VENDOR_DIR:-$SELF_DIR_ENV/vendor}"
 P_START="${P_START:-$VENDOR_DIR/pnode/start.sh}"
 D_START="${D_START:-$VENDOR_DIR/dnode/start.sh}"
+
+# ---- dspark 引擎（默认用另外 2 台：worker-1 + worker-2；不带 KV 传输）----
+DSPARK_START="${DSPARK_START:-$VENDOR_DIR/dspark/start.sh}"
+DSPARK_LAUNCH_PY_DIR="${DSPARK_LAUNCH_PY_DIR:-$VENDOR_DIR/dspark}"
+DSPARK_SHARED_DIR="${DSPARK_SHARED_DIR:-$INDEXSHARE_DIR/dspark}"
+DSPARK_MASTER="${DSPARK_MASTER:-$D_MASTER}"
+DSPARK_SLAVE="${DSPARK_SLAVE:-$D_SLAVE}"
+DSPARK_PORT="${DSPARK_PORT:-7100}"
+DSPARK_ENGINE_ID="${DSPARK_ENGINE_ID:-2}"
+# 必填（up.sh 会检查）：285B 主模型 / dspark 草稿权重
+MAIN_MODEL="${MAIN_MODEL:-}"
+DRAFT_MODEL="${DRAFT_MODEL:-}"
 PROXY_SH="${PROXY_SH:-$VENDOR_DIR/proxy/master_pnode_proxy.sh}"
 PROXY_STOP="${PROXY_STOP:-$VENDOR_DIR/proxy/stop.sh}"
 
