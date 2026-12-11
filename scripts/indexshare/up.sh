@@ -25,13 +25,24 @@ echo "权重     : $MODEL_PATH  (NUM_SPEC=$NUM_SPEC)"
 echo "入口     : http://<P master podIP>:$PROXY_PORT/v1/chat/completions"
 
 # 1) pod 状态
-for p in "$P_MASTER" "$P_SLAVE" "$D_MASTER" "$D_SLAVE"; do
+# 这次真正会用到的 pod（SLAVES=0 → 单节点模式，只用 master；ONLY 决定用哪一侧）
+SLAVES="${SLAVES:-1}"
+_only="${ONLY:-both}"
+CHECK_PODS=()
+case "$_only" in
+  pnode|both) CHECK_PODS+=("$P_MASTER"); [[ "$SLAVES" == "1" ]] && CHECK_PODS+=("$P_SLAVE") ;;
+esac
+case "$_only" in
+  dnode|both) CHECK_PODS+=("$D_MASTER"); [[ "$SLAVES" == "1" ]] && CHECK_PODS+=("$D_SLAVE") ;;
+esac
+[[ "$_only" == "dspark" ]] && { CHECK_PODS+=("$DSPARK_MASTER"); [[ "$SLAVES" == "1" ]] && CHECK_PODS+=("$DSPARK_SLAVE"); }
+for p in "${CHECK_PODS[@]}"; do
   pod_running "$p" || { echo "[ERR] pod 不存在或未 Running: $p"; exit 1; }
 done
-echo "[ok] 4 个 pod 都在 Running"
+echo "[ok] ${#CHECK_PODS[@]} 个 pod 都在 Running: ${CHECK_PODS[*]}"
 
 # 2) pod 内可见性：vendor 脚本 / launch_online_dp.py / proxy 实现 / pod_env / 权重
-for p in "$P_MASTER" "$P_SLAVE" "$D_MASTER" "$D_SLAVE"; do
+for p in "${CHECK_PODS[@]}"; do
   kexec "$p" "test -f '$POD_ENV' && test -f '$P_START' && test -f '$D_START' && test -f '$PROXY_SH'" \
     || { echo "[ERR] pod $p 里看不到仓库脚本（$POD_ENV / $P_START / $D_START / $PROXY_SH）——pod 是否挂载了 /hpfs/yfb？"; exit 1; }
   kexec "$p" "test -f '$P_LAUNCH_PY_DIR/launch_online_dp.py' && test -f '$P_LAUNCH_PY_DIR/run_dp_template.sh' && test -f '$D_LAUNCH_PY_DIR/launch_online_dp.py' && test -f '$D_LAUNCH_PY_DIR/run_dp_template.sh' && test -f '$PROXY_PY'" \
@@ -56,8 +67,8 @@ else
 fi
 
 # 2.5) 清掉过期的 master ip / rank 锁（否则 slave 会立刻读到上一次运行的 master IP）
-kexec "$P_MASTER" "rm -f '$P_SHARED_DIR'/master*.ip '$P_SHARED_DIR'/*rank.lock_r* 2>/dev/null || true"
-kexec "$D_MASTER" "rm -f '$D_SHARED_DIR'/master*.ip '$D_SHARED_DIR'/*rank.lock_r* 2>/dev/null || true"
+[[ "$_only" == "pnode" || "$_only" == "both" ]] && kexec "$P_MASTER" "rm -f '$P_SHARED_DIR'/master*.ip '$P_SHARED_DIR'/*rank.lock_r* 2>/dev/null || true"
+[[ "$_only" == "dnode" || "$_only" == "both" ]] && kexec "$D_MASTER" "rm -f '$D_SHARED_DIR'/master*.ip '$D_SHARED_DIR'/*rank.lock_r* 2>/dev/null || true"
 echo "[ok] 已清理过期 master ip / rank 锁"
 
 # 3) 起引擎（先 P 后 D）；已在跑就跳过
@@ -113,13 +124,13 @@ run_p=1; run_d=1
 [[ "$ONLY" == "dnode" ]] && run_p=0
 [[ "$ONLY" == "pnode" ]] && run_d=0
 [[ "$run_p" == "1" || "$run_d" == "1" ]] || { echo "[ERR] ONLY 只能是 pnode / dnode / both / dspark"; exit 1; }
-echo "模式     : ONLY=$ONLY  KV_TRANSFER=${KV_TRANSFER:-on}"
+echo "模式     : ONLY=$ONLY  SLAVES=$SLAVES  KV_TRANSFER=${KV_TRANSFER:-on}  DP_SIZE=${DP_SIZE:-2}"
 
 ok=1
 [[ "$run_p" == "1" ]] && { start_engine master pnode "$P_PORT" "$P_ENGINE_ID" "$P_MASTER" || ok=0; }
-[[ "$ok" == "1" && "$run_p" == "1" ]] && { start_engine slave pnode "$P_PORT" "$P_ENGINE_ID" "$P_SLAVE" || ok=0; }
+[[ "$ok" == "1" && "$run_p" == "1" && "$SLAVES" == "1" ]] && { start_engine slave pnode "$P_PORT" "$P_ENGINE_ID" "$P_SLAVE" || ok=0; }
 [[ "$ok" == "1" && "$run_d" == "1" ]] && { start_engine master dnode "$D_PORT" "$D_ENGINE_ID" "$D_MASTER" || ok=0; }
-[[ "$ok" == "1" && "$run_d" == "1" ]] && { start_engine slave dnode "$D_PORT" "$D_ENGINE_ID" "$D_SLAVE" || ok=0; }
+[[ "$ok" == "1" && "$run_d" == "1" && "$SLAVES" == "1" ]] && { start_engine slave dnode "$D_PORT" "$D_ENGINE_ID" "$D_SLAVE" || ok=0; }
 if [[ "$ok" != "1" ]]; then
   echo "[cleanup] 启动失败，自动清理已起的引擎（避免残留占着 NPU / 端口）"
   bash "$SELF_DIR/down.sh" || true
@@ -133,7 +144,7 @@ fi
 # 单侧模式：不起 proxy，直接用该侧 pod 的 7100
 if [[ "$run_p" != "1" || "$run_d" != "1" ]]; then
   echo "==== 完成（单侧模式，不起 proxy）===="
-  if [[ "$run_p" == "1" ]]; then pods="$P_MASTER $P_SLAVE"; else pods="$D_MASTER $D_SLAVE"; fi
+  if [[ "$run_p" == "1" ]]; then pods="$P_MASTER"; [[ "$SLAVES" == "1" ]] && pods="$pods $P_SLAVE"; else pods="$D_MASTER"; [[ "$SLAVES" == "1" ]] && pods="$pods $D_SLAVE"; fi
   for p in $pods; do
     echo "  http://$(pod_ip "$p"):7100/v1/chat/completions"
   done
