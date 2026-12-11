@@ -113,15 +113,17 @@ if [[ "$ONLY" == "dspark" ]]; then
   echo "草稿     : $DRAFT_MODEL"
   mkdir -p "$DSPARK_SHARED_DIR" 2>/dev/null || true
   kexec "$DSPARK_MASTER" "rm -f '$DSPARK_SHARED_DIR'/master*.ip '$DSPARK_SHARED_DIR'/*rank.lock_r* 2>/dev/null || true"
-  if ! start_engine master dspark "$DSPARK_PORT" "$DSPARK_ENGINE_ID" "$DSPARK_MASTER" \
-     || ! start_engine slave dspark "$DSPARK_PORT" "$DSPARK_ENGINE_ID" "$DSPARK_SLAVE"; then
+  ok=1
+  start_engine master dspark "$DSPARK_PORT" "$DSPARK_ENGINE_ID" "$DSPARK_MASTER" || ok=0
+  [[ "$ok" == "1" && "$SLAVES" == "1" ]] && { start_engine slave dspark "$DSPARK_PORT" "$DSPARK_ENGINE_ID" "$DSPARK_SLAVE" || ok=0; }
+  if [[ "$ok" != "1" ]]; then
     echo "[cleanup] 启动失败，自动清理"
     bash "$SELF_DIR/down.sh" || true
     exit 1
   fi
   wait_engine_ports "$DSPARK_MASTER" "dspark" || exit 1
   echo "==== 完成（dspark 模式，不起 proxy）===="
-  for p in "$DSPARK_MASTER" "$DSPARK_SLAVE"; do
+  for p in "${CHECK_PODS[@]}"; do
     echo "  http://$(pod_ip "$p"):${DSPARK_PORT}/v1/chat/completions"
   done
   echo "验证: curl -s --noproxy '*' http://<podIP>:${DSPARK_PORT}/v1/models | head -c 300"
