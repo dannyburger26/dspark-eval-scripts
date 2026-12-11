@@ -8,7 +8,7 @@
 #   DRAFT_MODEL=/hpfs/huawei/lzx/weights-285b-71W18W-RL-SWA-8-think/checkpoints/checkpoint_best \
 #   NUM_SPEC=7 bash scripts/exp/dspark_pod_start.sh
 #
-# 可调：PORT(7100) MAX_MODEL_LEN(196608) MAX_NUM_SEQS(1) MAX_BATCHED_TOKENS(8192)
+# 可调：PORT(7100) MAX_MODEL_LEN(196608) MAX_NUM_SEQS(32) MAX_BATCHED_TOKENS(16384)
 #       TREE_SPEC(0) PREFIX_CACHING(0) DETERMINISM(strict) ACJOB_NS(lql)
 #       POD_PREFIX(telechat4-285b-yfb-infer2-4node) KUBECTL_SUDO(1)
 # 停：POD=<同一个 pod> ONLY=dspark SLAVES=0 POD_PREFIX=... ACJOB_NS=... KUBECTL_SUDO=1 bash scripts/indexshare/down.sh
@@ -23,8 +23,8 @@ DRAFT_MODEL="${DRAFT_MODEL:?必须指定 DRAFT_MODEL（dspark 草稿权重路径
 NUM_SPEC="${NUM_SPEC:-7}"                 # 必须等于草稿 config.json 的 block_size
 PORT="${PORT:-7100}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-196608}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-1}"         # 串行权威口径
-MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-8192}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-32}"        # 与 4 节点 P 模板一致
+MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-16384}"   # 与 4 节点 P 模板一致
 TREE_SPEC="${TREE_SPEC:-0}"
 PREFIX_CACHING="${PREFIX_CACHING:-0}"     # 评测口径统一关
 DETERMINISM="${DETERMINISM:-strict}"
