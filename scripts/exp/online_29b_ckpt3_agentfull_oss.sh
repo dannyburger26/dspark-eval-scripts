@@ -4,12 +4,15 @@
 #
 #   ⚠️ 29B 的开源榜单和 285B 的 13 个**不是同一套**：这里是
 #      /hpfs/yfb/dspark-eval-scripts/datasets 下的 12 个（已从 evaldata 的 turns 格式转成 prompt）。
+#      与 285B 列表的交集 9 个（gsm8k/math500/aime25/humaneval/mbpp/livecodebench/mt-bench/alpaca/arena-hard-v2）
+#      **按 285B 表三的条数上限跑**（不是 29B 文件的全量条数）；
+#      29B 独有的 3 个（aime24/lbpp/swe-bench）用自身条数，不想要就用 ONLY_DATASETS 过滤掉。
 #
 #   顺序（先小后大，方便尽早暴露问题）：
-#     阶段 1：小开源集 8 个（aime24 30 / aime25 30 / mt-bench 80 / lbpp 162 / humaneval 164 /
-#             mbpp 257 / swe-bench 300 / math500 500）
+#     阶段 1：小开源集 7 个（aime24 30 / aime25 30 / mt-bench 80 / lbpp 162 / humaneval 164 /
+#             mbpp 256 / swe-bench 300）
 #     阶段 2：agent 全量 2 个（79dw4_full 2300 / s9fkf_full 2500）
-#     阶段 3：大开源集 4 个（arena-hard-v2 750 / livecodebench 1055 / gsm8k 1319 / alpaca 52002）
+#     阶段 3：5 个 500 条的（math500 / arena-hard-v2 / gsm8k / livecodebench / alpaca）
 #
 # 用法：
 #   DSH_ENV=env/server1.env \
@@ -17,7 +20,7 @@
 #   OSS_DIR=/hpfs/yfb/dspark-eval-scripts/datasets \
 #   bash scripts/exp/online_29b_ckpt3_agentfull_oss.sh bg
 #
-#   OSS_LIMIT=500   每个开源集最多跑 500 条（**强烈建议**：alpaca 全量 52002 条串行要 200+ 小时）
+#   OSS_LIMIT=200   在上面条数上限之上再统一压一刀（0=不压）
 #   LIMIT=200       agent 全量两个数据集各只跑 200 条
 #   ONLY_DATASETS=gsm8k,math500   只跑指定数据集（逗号分隔）
 #   DRY_RUN=1       先看口径与 14 个任务清单
@@ -56,25 +59,27 @@ oss_n() { local n="$1"; if [[ "$OSS_LIMIT" -gt 0 && "$OSS_LIMIT" -lt "$n" ]]; th
 echo "草稿     : $DRAFT_TAG  ($DRAFT)"
 echo "agent    : $AGENT_DIR  (79dw4=$LIMIT_79DW4  s9fkf=$LIMIT_S9FKF)"
 echo "开源集   : $OSS_DIR  (OSS_LIMIT=$OSS_LIMIT，0=全量)"
-echo "任务     : 小开源集 8 + agent 全量 2 + 大开源集 4 = 14"
+echo "任务     : 小开源集 7 + agent 全量 2 + 500 条的 5 个 = 14"
 
 online_run_tasks <<TASKS
 # 草稿标签|草稿路径|数据集|条数|think|数据集目录
-# ================= 阶段 1：小开源集 8 个 =================
+# ================= 阶段 1：小开源集 7 个 =================
+# 29B 独有（285B 列表里没有），用自身条数
 ${DRAFT_TAG}|$DRAFT|aime24|$(oss_n 30)|true|$OSS_DIR
+${DRAFT_TAG}|$DRAFT|lbpp|$(oss_n 162)|true|$OSS_DIR
+${DRAFT_TAG}|$DRAFT|swe-bench|$(oss_n 300)|true|$OSS_DIR
+# 与 285B 列表交集，按 285B 表三的条数上限
 ${DRAFT_TAG}|$DRAFT|aime25|$(oss_n 30)|true|$OSS_DIR
 ${DRAFT_TAG}|$DRAFT|mt-bench|$(oss_n 80)|true|$OSS_DIR
-${DRAFT_TAG}|$DRAFT|lbpp|$(oss_n 162)|true|$OSS_DIR
 ${DRAFT_TAG}|$DRAFT|humaneval|$(oss_n 164)|true|$OSS_DIR
-${DRAFT_TAG}|$DRAFT|mbpp|$(oss_n 257)|true|$OSS_DIR
-${DRAFT_TAG}|$DRAFT|swe-bench|$(oss_n 300)|true|$OSS_DIR
-${DRAFT_TAG}|$DRAFT|math500|$(oss_n 500)|true|$OSS_DIR
+${DRAFT_TAG}|$DRAFT|mbpp|$(oss_n 256)|true|$OSS_DIR
 # ================= 阶段 2：agent 全量 2 个 =================
 ${DRAFT_TAG}|$DRAFT|agent_telechat_79dw4_full|${LIMIT_79DW4}|true|$AGENT_DIR
 ${DRAFT_TAG}|$DRAFT|agent_telechat_s9fkf_full|${LIMIT_S9FKF}|true|$AGENT_DIR
-# ================= 阶段 3：大开源集 4 个 =================
-${DRAFT_TAG}|$DRAFT|arena-hard-v2|$(oss_n 750)|true|$OSS_DIR
-${DRAFT_TAG}|$DRAFT|livecodebench|$(oss_n 1055)|true|$OSS_DIR
-${DRAFT_TAG}|$DRAFT|gsm8k|$(oss_n 1319)|true|$OSS_DIR
-${DRAFT_TAG}|$DRAFT|alpaca|$(oss_n 52002)|true|$OSS_DIR
+# ================= 阶段 3：5 个 500 条的 =================
+${DRAFT_TAG}|$DRAFT|math500|$(oss_n 500)|true|$OSS_DIR
+${DRAFT_TAG}|$DRAFT|arena-hard-v2|$(oss_n 500)|true|$OSS_DIR
+${DRAFT_TAG}|$DRAFT|gsm8k|$(oss_n 500)|true|$OSS_DIR
+${DRAFT_TAG}|$DRAFT|livecodebench|$(oss_n 500)|true|$OSS_DIR
+${DRAFT_TAG}|$DRAFT|alpaca|$(oss_n 500)|true|$OSS_DIR
 TASKS
