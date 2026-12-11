@@ -106,7 +106,9 @@ online_stop() {
   sleep "${STOP_WAIT:-15}"
   # 只检查、不强杀：这台机器上可能有别的容器/任务也在跑 vllm，按名字 pkill 会误杀别人的服务。
   local left
-  left="$(pgrep -f "vllm serve" 2>/dev/null | wc -l | tr -d ' ')"
+  # 注意：没有残留时 pgrep 返回 1，run 脚本是 set -euo pipefail，管道会整体失败并让 run 静默退出，
+  # 所以这里必须把 pgrep 的「无匹配」吞掉（|| true）。
+  left="$( { pgrep -f "vllm serve" 2>/dev/null || true; } | wc -l | tr -d ' ')"
   if [[ "$left" != "0" ]]; then
     echo "  [warn] 停止后机器上仍有 ${left} 个 vllm serve 进程（可能属于别的容器/任务，本脚本不会动它们）："
     pgrep -af "vllm serve" 2>/dev/null | cut -c1-150 | sed 's/^/         /'
