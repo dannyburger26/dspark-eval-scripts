@@ -28,6 +28,14 @@ echo "入口     : http://<P master podIP>:$PROXY_PORT/v1/chat/completions"
 # 这次真正会用到的 pod（SLAVES=0 → 单节点模式，只用 master；ONLY 决定用哪一侧）
 SLAVES="${SLAVES:-1}"
 _only="${ONLY:-both}"
+
+# 单节点（SLAVES=0）必须完全不传 --data-parallel-*：
+# dp_size=1 时 vLLM 不启动 DP coordinator，但 EngineCore 仍会去连 data-parallel-address 的 TCP store → 卡死在 create_tcp_store。
+if [[ "$SLAVES" != "1" ]]; then
+  DP_SIZE=0
+  DP_SIZE_LOCAL=1
+  echo "[info] 单节点模式：强制 DP_SIZE=0（不传 --data-parallel-*）"
+fi
 CHECK_PODS=()
 case "$_only" in
   pnode|both) CHECK_PODS+=("$P_MASTER"); [[ "$SLAVES" == "1" ]] && CHECK_PODS+=("$P_SLAVE") ;;
