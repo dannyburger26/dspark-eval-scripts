@@ -27,6 +27,21 @@ parser_args=()
 [[ "$rp" != "none" ]] && parser_args+=(--reasoning-parser "$rp")
 [[ "$tp" != "none" ]] && parser_args+=(--enable-auto-tool-choice --tool-call-parser "$tp")
 
+# kv-transfer（Mooncake PD 分离）：KV_TRANSFER=none 时不传，引擎就是普通 vllm serve（不需要 D 侧 / MMC）。
+kv_args=()
+if [[ "${KV_TRANSFER:-on}" != "none" ]]; then
+  kv_args+=(--kv-transfer-config "{
+    \"kv_connector\": \"MooncakeConnectorV1\",
+    \"kv_role\": \"kv_producer\",
+    \"kv_port\": \"${10}\",
+    \"engine_id\": \"${11}\",
+    \"kv_connector_extra_config\": {
+        \"prefill\": {\"dp_size\": $3, \"tp_size\": $7}, \"decode\":  {\"dp_size\": ${12}, \"tp_size\": ${13}}
+    }
+  }")
+fi
+
+
 # speculative-config：默认带 index_share_for_mtp_iteration；
 # 若这版 vllm 的 SpeculativeConfig 不认这个字段（会报 unexpected_keyword_argument），
 # 用 INDEX_SHARE_FOR_MTP_ITERATION=none 去掉它先跑起来（注意：Index Share for MTP 迭代就不会生效）。
@@ -45,6 +60,7 @@ echo "local_ip is ${local_ip}" >> $log_file 2>&1
 echo "nic_name is ${nic_name}" >> $log_file 2>&1
 echo "weights is ${weights}  num_spec=${num_spec}  index_share=${index_share}  served=${served_name}" >> $log_file 2>&1
 echo "speculative_config=${spec_cfg}  reasoning_parser=${rp}  tool_call_parser=${tp}" >> $log_file 2>&1
+echo "kv_transfer=${KV_TRANSFER:-on}" >> $log_file 2>&1
 echo "MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-<未设置>}  exists=$([[ -f "${MMC_LOCAL_CONFIG_PATH:-}" ]] && echo yes || echo no)" >> $log_file 2>&1
 ###################################
 
@@ -121,15 +137,5 @@ nohup vllm serve "$weights" \
  --chat-template "$weights/chat_template.jinja" \
  --tokenizer-mode hf \
  --enable-prompt-tokens-details \
- --kv-transfer-config \
-  "{
-    \"kv_connector\": \"MooncakeConnectorV1\",
-    \"kv_role\": \"kv_producer\",
-    \"kv_port\": \"${10}\",
-    \"engine_id\": \"${11}\",
-    \"kv_connector_extra_config\": {
-        \"prefill\": {\"dp_size\": $3, \"tp_size\": $7},
-        \"decode\":  {\"dp_size\": ${12}, \"tp_size\": ${13}}
-    }
-  }" \
+ "${kv_args[@]+"${kv_args[@]}"}" \
  >> $log_file 2>&1 &

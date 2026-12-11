@@ -27,6 +27,21 @@ parser_args=()
 [[ "$rp" != "none" ]] && parser_args+=(--reasoning-parser "$rp")
 [[ "$tp" != "none" ]] && parser_args+=(--enable-auto-tool-choice --tool-call-parser "$tp")
 
+# kv-transfer（Mooncake PD 分离）：KV_TRANSFER=none 时不传，引擎就是普通 vllm serve（不需要 D 侧 / MMC）。
+kv_args=()
+if [[ "${KV_TRANSFER:-on}" != "none" ]]; then
+  kv_args+=(--kv-transfer-config "{
+    \"kv_connector\": \"MooncakeConnectorV1\",
+    \"kv_role\": \"kv_consumer\",
+    \"kv_port\": \"${10}\",
+    \"engine_id\": \"${11}\",
+    \"kv_connector_extra_config\": {
+        \"prefill\": {\"dp_size\": ${12}, \"tp_size\": ${13}}, \"decode\":  {\"dp_size\": $3, \"tp_size\": $7}
+    }
+  }")
+fi
+
+
 # D 侧 cudagraph：spec-decode 要求 capture shape 是 (num_spec+1) 的倍数，序列并行要求是 TP(16) 的倍数。
 # 原模板写死 [1,2,4,8,16,32,64]，在 num_spec=5（→6）时和 16 没有公倍数 → 引擎报
 #   "Can't determine cudagraph shapes that are both a multiple of 6 ... and 16 ..."
@@ -61,6 +76,7 @@ echo "nic_name is ${nic_name}" >> $log_file 2>&1
 echo "local_ip is ${local_ip}" >> $log_file 2>&1
 echo "weights is ${weights}  num_spec=${num_spec}  index_share=${index_share}  served=${served_name}" >> $log_file 2>&1
 echo "speculative_config=${spec_cfg}  reasoning_parser=${rp}  tool_call_parser=${tp}" >> $log_file 2>&1
+echo "kv_transfer=${KV_TRANSFER:-on}" >> $log_file 2>&1
 echo "cudagraph_mode=${cg_mode}  cudagraph_capture_sizes=${cg_sizes}" >> $log_file 2>&1
 echo "MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-<未设置>}  exists=$([[ -f "${MMC_LOCAL_CONFIG_PATH:-}" ]] && echo yes || echo no)" >> $log_file 2>&1
 ###################################
@@ -135,15 +151,5 @@ nohup vllm serve "$weights" \
  --chat-template "$weights/chat_template.jinja" \
  --tokenizer-mode hf \
  --enable-prompt-tokens-details \
- --kv-transfer-config \
-  "{
-    \"kv_connector\": \"MooncakeConnectorV1\",
-    \"kv_role\": \"kv_consumer\",
-    \"kv_port\": \"${10}\",
-    \"engine_id\": \"${11}\",
-    \"kv_connector_extra_config\": {
-        \"prefill\": {\"dp_size\": ${12}, \"tp_size\": ${13}},
-        \"decode\":  {\"dp_size\": $3, \"tp_size\": $7}
-    }
-  }" \
+ "${kv_args[@]+"${kv_args[@]}"}" \
   >> $log_file 2>&1 &

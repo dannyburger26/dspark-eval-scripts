@@ -78,22 +78,43 @@ start_engine() {  # start_engine <role> <node_type> <port> <engine_id> <pod>
   echo "[engine] $node_type/$role  pod=$pod  ip=$pod_ip  port=$port  engine_id=$eid  start=$start_sh"
   # ⚠️ kubectl exec 不会把宿主机的环境变量带进 pod，所以权重/投机层数/index share 等必须显式转发，
   #    否则模板只会用 pod_env.sh 里的默认值（之前 INDEX_SHARE_FOR_MTP_ITERATION=none 就是这样失效的）。
-  kexec "$pod" "source '$POD_ENV' && INDEXSHARE_DIR='$INDEXSHARE_DIR' SHARED_DIR='$shared' LAUNCH_PY_DIR='$launch_dir' LOCAL_IP='$pod_ip' NIC_NAME='${NIC_NAME:-}' MODEL_PATH='$MODEL_PATH' NUM_SPEC='$NUM_SPEC' NUM_SPECULATIVE_TOKENS='${NUM_SPECULATIVE_TOKENS:-$NUM_SPEC}' SERVED_MODEL_NAME='${SERVED_MODEL_NAME:-}' INDEX_SHARE_FOR_MTP_ITERATION='${INDEX_SHARE_FOR_MTP_ITERATION:-true}' MMC_LOCAL_CONFIG_PATH='${MMC_LOCAL_CONFIG_PATH:-}' CLEAN_LFK_CACHE='${CLEAN_LFK_CACHE:-0}' USE_FASTOKENS='${USE_FASTOKENS:-0}' REASONING_PARSER='${REASONING_PARSER:-xing4_0}' TOOL_CALL_PARSER='${TOOL_CALL_PARSER:-xing4_0}' CUDAGRAPH_MODE='${CUDAGRAPH_MODE:-none}' CUDAGRAPH_CAPTURE_SIZES='${CUDAGRAPH_CAPTURE_SIZES:-}' bash '$start_sh' $role $port $eid" \
+  kexec "$pod" "source '$POD_ENV' && INDEXSHARE_DIR='$INDEXSHARE_DIR' SHARED_DIR='$shared' LAUNCH_PY_DIR='$launch_dir' LOCAL_IP='$pod_ip' NIC_NAME='${NIC_NAME:-}' MODEL_PATH='$MODEL_PATH' NUM_SPEC='$NUM_SPEC' NUM_SPECULATIVE_TOKENS='${NUM_SPECULATIVE_TOKENS:-$NUM_SPEC}' SERVED_MODEL_NAME='${SERVED_MODEL_NAME:-}' INDEX_SHARE_FOR_MTP_ITERATION='${INDEX_SHARE_FOR_MTP_ITERATION:-true}' MMC_LOCAL_CONFIG_PATH='${MMC_LOCAL_CONFIG_PATH:-}' CLEAN_LFK_CACHE='${CLEAN_LFK_CACHE:-0}' USE_FASTOKENS='${USE_FASTOKENS:-0}' REASONING_PARSER='${REASONING_PARSER:-xing4_0}' TOOL_CALL_PARSER='${TOOL_CALL_PARSER:-xing4_0}' CUDAGRAPH_MODE='${CUDAGRAPH_MODE:-none}' CUDAGRAPH_CAPTURE_SIZES='${CUDAGRAPH_CAPTURE_SIZES:-}' KV_TRANSFER='${KV_TRANSFER:-on}' bash '$start_sh' $role $port $eid" \
     || { echo "[ERR] 启动失败: $pod"; return 1; }
 }
 
-if ! start_engine master pnode "$P_PORT" "$P_ENGINE_ID" "$P_MASTER" \
-   || ! start_engine slave  pnode "$P_PORT" "$P_ENGINE_ID" "$P_SLAVE" \
-   || ! start_engine master dnode "$D_PORT" "$D_ENGINE_ID" "$D_MASTER" \
-   || ! start_engine slave  dnode "$D_PORT" "$D_ENGINE_ID" "$D_SLAVE"; then
+# ONLY=pnode|dnode|both（默认 both）；单侧模式不起 proxy，直接连该侧的 7100
+ONLY="${ONLY:-both}"
+run_p=1; run_d=1
+[[ "$ONLY" == "dnode" ]] && run_p=0
+[[ "$ONLY" == "pnode" ]] && run_d=0
+[[ "$run_p" == "1" || "$run_d" == "1" ]] || { echo "[ERR] ONLY 只能是 pnode / dnode / both"; exit 1; }
+echo "模式     : ONLY=$ONLY  KV_TRANSFER=${KV_TRANSFER:-on}"
+
+ok=1
+[[ "$run_p" == "1" ]] && { start_engine master pnode "$P_PORT" "$P_ENGINE_ID" "$P_MASTER" || ok=0; }
+[[ "$ok" == "1" && "$run_p" == "1" ]] && { start_engine slave pnode "$P_PORT" "$P_ENGINE_ID" "$P_SLAVE" || ok=0; }
+[[ "$ok" == "1" && "$run_d" == "1" ]] && { start_engine master dnode "$D_PORT" "$D_ENGINE_ID" "$D_MASTER" || ok=0; }
+[[ "$ok" == "1" && "$run_d" == "1" ]] && { start_engine slave dnode "$D_PORT" "$D_ENGINE_ID" "$D_SLAVE" || ok=0; }
+if [[ "$ok" != "1" ]]; then
   echo "[cleanup] 启动失败，自动清理已起的引擎（避免残留占着 NPU / 端口）"
   bash "$SELF_DIR/down.sh" || true
   exit 1
 fi
 
 # 4) 等引擎端口
-wait_engine_ports "$P_MASTER" "P" || exit 1
-wait_engine_ports "$D_MASTER" "D" || exit 1
+[[ "$run_p" == "1" ]] && { wait_engine_ports "$P_MASTER" "P" || exit 1; }
+[[ "$run_d" == "1" ]] && { wait_engine_ports "$D_MASTER" "D" || exit 1; }
+
+# 单侧模式：不起 proxy，直接用该侧 pod 的 7100
+if [[ "$run_p" != "1" || "$run_d" != "1" ]]; then
+  echo "==== 完成（单侧模式，不起 proxy）===="
+  if [[ "$run_p" == "1" ]]; then pods="$P_MASTER $P_SLAVE"; else pods="$D_MASTER $D_SLAVE"; fi
+  for p in $pods; do
+    echo "  http://$(pod_ip "$p"):7100/v1/chat/completions"
+  done
+  echo "验证: curl -s --noproxy '*' http://<podIP>:7100/v1/models | head -c 300"
+  exit 0
+fi
 
 # 5) 起 proxy（跑在 P master pod 内）
 SVC_IP="$(pod_ip "$P_MASTER")"
