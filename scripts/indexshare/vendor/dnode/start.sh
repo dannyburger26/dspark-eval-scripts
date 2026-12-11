@@ -14,8 +14,16 @@ if [[ "${CLEAN_LFK_CACHE:-0}" == "1" ]]; then
   rm -rf /hpfs/huawei/lfk/convert/0429/quant/__pycache__ 2>/dev/null || true
 fi
 
-local_ip="$(hostname -i)"
-nic_name="$(ifconfig | grep -B 1 "$local_ip" | awk 'NR==1 {print substr($1, 1, length($1)-1)}')"
+# local_ip：优先用 up.sh 传入的 podIP；pod 里可能没有 hostname 命令，所以多级回退
+local_ip="${LOCAL_IP:-}"
+[[ -n "$local_ip" ]] || local_ip="$(hostname -i 2>/dev/null | awk '{print $1}')"
+[[ -n "$local_ip" ]] || local_ip="$(ip -4 -o addr show 2>/dev/null | awk '{split($4,a,"/"); if (a[1] !~ /^127\./) {print a[1]; exit}}')"
+[[ -n "$local_ip" ]] || { echo "[ERR] 拿不到 local_ip（hostname/ip 都不可用），请传 LOCAL_IP=<podIP>"; exit 1; }
+
+nic_name="${NIC_NAME:-}"
+[[ -n "$nic_name" ]] || nic_name="$(ifconfig 2>/dev/null | grep -B 1 "$local_ip" | awk 'NR==1 {print substr($1, 1, length($1)-1)}')"
+[[ -n "$nic_name" ]] || nic_name="$(ip -o -4 addr show 2>/dev/null | awk -v ip="$local_ip" '{split($4,a,"/"); if (a[1]==ip) {print $2; exit}}')"
+[[ -n "$nic_name" ]] || { echo "[ERR] 拿不到 nic_name（ifconfig/ip 都不可用），请传 NIC_NAME=<网卡名>"; exit 1; }
 
 SHARED_DIR="${SHARED_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 mkdir -p "$SHARED_DIR"

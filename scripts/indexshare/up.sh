@@ -73,15 +73,21 @@ start_engine() {  # start_engine <role> <node_type> <port> <engine_id> <pod>
     echo "[skip] $pod 上已有 vllm serve 在监听"
     return 0
   fi
-  echo "[engine] $node_type/$role  pod=$pod  port=$port  engine_id=$eid  start=$start_sh"
-  kexec "$pod" "source '$POD_ENV' && INDEXSHARE_DIR='$INDEXSHARE_DIR' SHARED_DIR='$shared' LAUNCH_PY_DIR='$launch_dir' bash '$start_sh' $role $port $eid" \
+  local pod_ip; pod_ip="$(pod_ip "$pod")"
+  [[ -n "$pod_ip" ]] || { echo "[ERR] 拿不到 $pod 的 podIP"; return 1; }
+  echo "[engine] $node_type/$role  pod=$pod  ip=$pod_ip  port=$port  engine_id=$eid  start=$start_sh"
+  kexec "$pod" "source '$POD_ENV' && INDEXSHARE_DIR='$INDEXSHARE_DIR' SHARED_DIR='$shared' LAUNCH_PY_DIR='$launch_dir' LOCAL_IP='$pod_ip' bash '$start_sh' $role $port $eid" \
     || { echo "[ERR] 启动失败: $pod"; return 1; }
 }
 
-start_engine master pnode "$P_PORT" "$P_ENGINE_ID" "$P_MASTER" || exit 1
-start_engine slave  pnode "$P_PORT" "$P_ENGINE_ID" "$P_SLAVE"  || exit 1
-start_engine master dnode "$D_PORT" "$D_ENGINE_ID" "$D_MASTER" || exit 1
-start_engine slave  dnode "$D_PORT" "$D_ENGINE_ID" "$D_SLAVE"  || exit 1
+if ! start_engine master pnode "$P_PORT" "$P_ENGINE_ID" "$P_MASTER" \
+   || ! start_engine slave  pnode "$P_PORT" "$P_ENGINE_ID" "$P_SLAVE" \
+   || ! start_engine master dnode "$D_PORT" "$D_ENGINE_ID" "$D_MASTER" \
+   || ! start_engine slave  dnode "$D_PORT" "$D_ENGINE_ID" "$D_SLAVE"; then
+  echo "[cleanup] 启动失败，自动清理已起的引擎（避免残留占着 NPU / 端口）"
+  bash "$SELF_DIR/down.sh" || true
+  exit 1
+fi
 
 # 4) 等引擎端口
 wait_engine_ports "$P_MASTER" "P" || exit 1
