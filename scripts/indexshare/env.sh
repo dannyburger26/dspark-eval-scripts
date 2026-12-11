@@ -48,7 +48,8 @@ P_SHARED_DIR="${P_SHARED_DIR:-$INDEXSHARE_DIR/pnode}"
 D_SHARED_DIR="${D_SHARED_DIR:-$INDEXSHARE_DIR/dnode}"
 PROXY_LOG_DIR="${PROXY_LOG_DIR:-$INDEXSHARE_DIR/proxy}"
 
-# launch_online_dp.py 与 proxy 实现仍引用工程目录（不复制进仓库）
-P_LAUNCH_PY_DIR="${P_LAUNCH_PY_DIR:-$INDEXSHARE_DIR/pnode}"
-D_LAUNCH_PY_DIR="${D_LAUNCH_PY_DIR:-$INDEXSHARE_DIR/dnode}"
+# launch_online_dp.py + run_dp_template.sh 用仓库里参数化的版本（权重/投机层数走 MODEL_PATH/NUM_SPEC）
+P_LAUNCH_PY_DIR="${P_LAUNCH_PY_DIR:-$VENDOR_DIR/pnode}"
+D_LAUNCH_PY_DIR="${D_LAUNCH_PY_DIR:-$VENDOR_DIR/dnode}"
+# proxy 实现（load_balance_proxy_server_example.py，37KB）仍引用工程目录，不复制进仓库
 PROXY_PY="${PROXY_PY:-$INDEXSHARE_DIR/proxy/load_balance_proxy_server_example.py}"

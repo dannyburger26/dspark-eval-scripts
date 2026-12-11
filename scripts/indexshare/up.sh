@@ -33,8 +33,8 @@ echo "[ok] 4 个 pod 都在 Running"
 for p in "$P_MASTER" "$P_SLAVE" "$D_MASTER" "$D_SLAVE"; do
   kexec "$p" "test -f '$POD_ENV' && test -f '$P_START' && test -f '$D_START' && test -f '$PROXY_SH'" \
     || { echo "[ERR] pod $p 里看不到仓库脚本（$POD_ENV / $P_START / $D_START / $PROXY_SH）——pod 是否挂载了 /hpfs/yfb？"; exit 1; }
-  kexec "$p" "test -f '$P_LAUNCH_PY_DIR/launch_online_dp.py' && test -f '$D_LAUNCH_PY_DIR/launch_online_dp.py' && test -f '$PROXY_PY'" \
-    || { echo "[ERR] pod $p 里看不到工程文件（$P_LAUNCH_PY_DIR/launch_online_dp.py、$D_LAUNCH_PY_DIR/launch_online_dp.py、$PROXY_PY）——INDEXSHARE_DIR 是否正确？"; exit 1; }
+  kexec "$p" "test -f '$P_LAUNCH_PY_DIR/launch_online_dp.py' && test -f '$P_LAUNCH_PY_DIR/run_dp_template.sh' && test -f '$D_LAUNCH_PY_DIR/launch_online_dp.py' && test -f '$D_LAUNCH_PY_DIR/run_dp_template.sh' && test -f '$PROXY_PY'" \
+    || { echo "[ERR] pod $p 里看不到 vendor 的 launch/template 或工程的 proxy 实现（$PROXY_PY）——INDEXSHARE_DIR / 仓库路径是否正确？"; exit 1; }
   kexec "$p" "test -d '$MODEL_PATH'" \
     || { echo "[ERR] pod $p 里看不到权重 $MODEL_PATH"; exit 1; }
 done

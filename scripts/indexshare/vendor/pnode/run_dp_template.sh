@@ -1,0 +1,111 @@
+# P 引擎（kv_producer）启动模板 —— vendored 自 indexshare 工程的 pnode/run_dp_template.sh。
+#
+# 与原文件的差别只有「参数化」三处（其余 flag 一字不改）：
+#   1) 权重：      weights=${MODEL_PATH:-<mtp5 默认>}
+#   2) 投机层数：  --speculative-config 用 ${NUM_SPEC:-5} + ${INDEX_SHARE_FOR_MTP_ITERATION:-true}
+#   3) served 名： ${SERVED_MODEL_NAME:-TeleChat3-285B}
+# 另外日志 / MMC 配置路径改成跟随 SHARED_DIR / INDEXSHARE_DIR（模板本身在仓库里，不再用 $(dirname $0)）。
+#
+# 位置参数（由 launch_online_dp.py 传入）：
+#   $1 visible_devices  $2 port  $3 dp_size  $4 dp_rank  $5 dp_address  $6 dp_rpc_port  $7 tp_size
+#   $8 local_ip  $9 nic_name  $10 kv_port  $11 engine_id  $12 decode_dp_size  $13 decode_tp_size  $14 pcp_size
+
+local_ip=$8
+nic_name=$9
+
+weights="${MODEL_PATH:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindexshare_1m_8_261204_5000_hf}"
+num_spec="${NUM_SPEC:-5}"
+index_share="${INDEX_SHARE_FOR_MTP_ITERATION:-true}"
+served_name="${SERVED_MODEL_NAME:-TeleChat3-285B}"
+
+##################################
+# 日志落工程目录（SHARED_DIR = $INDEXSHARE_DIR/pnode），与原工程一致
+current_dir="${SHARED_DIR:-$(cd $(dirname $0);pwd)}"
+log_file="${current_dir}/${local_ip}_$(date +%Y%m%d_%H%M).log"
+echo "master_ip is ${5}" >> $log_file 2>&1
+echo "local_ip is ${local_ip}" >> $log_file 2>&1
+echo "nic_name is ${nic_name}" >> $log_file 2>&1
+echo "weights is ${weights}  num_spec=${num_spec}  index_share=${index_share}  served=${served_name}" >> $log_file 2>&1
+###################################
+
+export HCCL_IF_IP=$local_ip
+export GLOO_SOCKET_IFNAME=$nic_name
+export TP_SOCKET_IFNAME=$nic_name
+export HCCL_SOCKET_IFNAME=$nic_name
+
+export VLLM_RPC_TIMEOUT=3600000
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+export HCCL_EXEC_TIMEOUT=600
+export HCCL_CONNECT_TIMEOUT=600
+
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=10
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_BUFFSIZE=768
+export TASK_QUEUE_ENABLE=1
+export HCCL_OP_EXPANSION_MODE="AIV"
+export USE_MULTI_BLOCK_POOL=1
+export VLLM_USE_V1=1
+export ASCEND_RT_VISIBLE_DEVICES=$1
+export ASCEND_BUFFER_POOL=0:0
+export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libjemalloc.so.2:$LD_PRELOAD
+
+export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:/usr/local/lib:$LD_LIBRARY_PATH
+
+export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
+export VLLM_ASCEND_ENABLE_MLAPO=1
+export CPU_AFFINITY_CONF=1
+export ASCEND_AGGREGATE_ENABLE=1
+export ASCEND_TRANSPORT_PRINT=1
+export ACL_OP_INIT_MODE=1
+export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+export VLLM_LOGGING_LEVEL=INFO
+export PYTHONHASHSEED=0
+export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-${INDEXSHARE_DIR}/mmc/config/mmc-local-0.conf}"
+export LD_LIBRARY_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/lib:/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:/usr/local/lib:$LD_LIBRARY_PATH
+
+export VLLM_USE_FASTOKENS=1
+
+# P 引擎 (1M 混部 P 引擎同构): TP16 x DP2 x DCP16 + dsa_cp + FlashComm1; 1M KV = 63.31/16 ≈ 3.96GB/卡
+nohup vllm serve "$weights" \
+ --host 0.0.0.0 \
+ --port $2 \
+ --data-parallel-size $3 \
+ --data-parallel-rank $4 \
+ --data-parallel-address $5 \
+ --data-parallel-rpc-port $6 \
+ --tensor-parallel-size $7 \
+ --enable-expert-parallel \
+ --seed 1024 \
+ --served-model-name "$served_name" \
+ --max-model-len 524288 \
+ --max-num-batched-tokens 16384 \
+ --max-num-seqs 32 \
+ --trust-remote-code \
+ --gpu-memory-utilization 0.85 \
+ --prefill-context-parallel-size 1 \
+ --decode-context-parallel-size 16 \
+ --cp-kv-cache-interleave-size 128 \
+ --enforce-eager \
+ --speculative-config "{\"method\": \"mtp\", \"num_speculative_tokens\": ${num_spec}, \"index_share_for_mtp_iteration\": ${index_share}}" \
+ --profiler-config '{"profiler": "torch", "torch_profiler_dir": "./vllm_profile", "torch_profiler_with_stack": false}' \
+ --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true, "ascend_compilation_config": {"enable_npugraph_ex": true}}' \
+ --uvicorn-log-level "error" \
+ --reasoning-parser xing4_0 \
+ --enable-auto-tool-choice \
+ --tool-call-parser xing4_0 \
+ --chat-template "$weights/chat_template.jinja" \
+ --tokenizer-mode hf \
+ --enable-prompt-tokens-details \
+ --kv-transfer-config \
+  "{
+    \"kv_connector\": \"MooncakeConnectorV1\",
+    \"kv_role\": \"kv_producer\",
+    \"kv_port\": \"${10}\",
+    \"engine_id\": \"${11}\",
+    \"kv_connector_extra_config\": {
+        \"prefill\": {\"dp_size\": $3, \"tp_size\": $7},
+        \"decode\":  {\"dp_size\": ${12}, \"tp_size\": ${13}}
+    }
+  }" \
+ >> $log_file 2>&1 &

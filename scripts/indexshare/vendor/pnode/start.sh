@@ -37,16 +37,19 @@ dp_size_local=1
 decode_tp_size=16
 decode_dp_size=2
 
-LAUNCH_PY_DIR="${LAUNCH_PY_DIR:-${INDEXSHARE_DIR:-/hpfs/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M}/pnode}"
+# launch_online_dp.py 与 run_dp_template.sh 用仓库里参数化的版本（cd 到 vendor 目录后按 ./ 相对路径调用）
+LAUNCH_PY_DIR="${LAUNCH_PY_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 LAUNCH_PY="${LAUNCH_PY_DIR}/launch_online_dp.py"
-[[ -f "$LAUNCH_PY" ]] || { echo "[ERR] 找不到 $LAUNCH_PY（pod 内是否挂载了工程目录？）"; exit 1; }
+[[ -f "$LAUNCH_PY" ]] || { echo "[ERR] 找不到 $LAUNCH_PY（pod 内是否挂载了仓库目录？）"; exit 1; }
+[[ -f "${LAUNCH_PY_DIR}/run_dp_template.sh" ]] || { echo "[ERR] 找不到 ${LAUNCH_PY_DIR}/run_dp_template.sh"; exit 1; }
 
 echo "[pnode/$ROLE] RANK=$RANK local_ip=$local_ip nic=$nic_name master_ip=$master_ip kv_port=$KV_PORT engine_id=$ENGINE_ID"
 echo "[pnode/$ROLE] model=${MODEL_PATH:-（未设置，用 launch_online_dp.py 默认）} num_spec=${NUM_SPEC:-（未设置）}"
 
 dp_rank_start=$((RANK * dp_size_local))
-# 与原脚本一致：先 cd 到共享目录，launch_online_dp.py 的相对路径产物（rank 锁等）落在那里
-cd "$SHARED_DIR" || exit 1
+# launch_online_dp.py 用 ./run_dp_template.sh 相对路径 → 必须 cd 到 vendor 目录；
+# 日志 / rank 锁等产物由模板按 SHARED_DIR（工程 pnode|dnode 目录）落盘
+cd "$LAUNCH_PY_DIR" || exit 1
 exec python "$LAUNCH_PY" \
   --tp-size "$tp_size" \
   --dp-size "$dp_size" \
