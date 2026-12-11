@@ -11,12 +11,29 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SELF_DIR/env.sh"
 source "$SELF_DIR/common.sh"
 
-PODS=("$P_MASTER" "$P_SLAVE" "$D_MASTER" "$D_SLAVE")
+# 只停这次真正用到的 pod：ONLY=pnode|dnode|both|dspark（默认 both），SLAVES=0 → 单节点只停 master。
+# 例：ONLY=pnode SLAVES=0 bash scripts/indexshare/down.sh   → 只停 P master
+SLAVES="${SLAVES:-1}"
+_only="${ONLY:-both}"
+PODS=()
+case "$_only" in
+  pnode|both) PODS+=("$P_MASTER"); [[ "$SLAVES" == "1" ]] && PODS+=("$P_SLAVE") ;;
+esac
+case "$_only" in
+  dnode|both) PODS+=("$D_MASTER"); [[ "$SLAVES" == "1" ]] && PODS+=("$D_SLAVE") ;;
+esac
+if [[ "$_only" == "dspark" ]]; then
+  PODS+=("$DSPARK_MASTER"); [[ "$SLAVES" == "1" ]] && PODS+=("$DSPARK_SLAVE")
+fi
+[[ ${#PODS[@]} -gt 0 ]] || { echo "[ERR] ONLY 只能是 pnode / dnode / both / dspark"; exit 1; }
+echo "==== 只停这些 pod（ONLY=$_only SLAVES=$SLAVES）：${PODS[*]} ===="
 # 叶子优先顺序在 vendor/kill_engine.sh 里
 RESIDUAL_PAT='vllm|EngineCore|DPCoordinator|VLLM::|multiproc'
 
-echo "==== 停 proxy（P master pod）===="
-kexec "$P_MASTER" "bash '$PROXY_STOP'" 2>/dev/null || echo "[warn] proxy/stop.sh 执行失败或 proxy 未启动"
+if [[ " ${PODS[*]} " == *" $P_MASTER "* ]]; then
+  echo "==== 停 proxy（P master pod）===="
+  kexec "$P_MASTER" "bash '$PROXY_STOP'" 2>/dev/null || echo "[warn] proxy/stop.sh 执行失败或 proxy 未启动"
+fi
 
 echo "==== 停引擎（叶子优先：TERM → 5s → KILL）===="
 # 用独立脚本文件执行：直接 pkill -f 会把执行它的 bash -c 也匹配上并杀掉（exit 137），清不干净
@@ -36,8 +53,9 @@ for p in "${PODS[@]}"; do
 done
 
 # rank 锁（落在 vendor 的共享目录里）
-rm -f "$P_SHARED_DIR"/pnode_rank.lock_r* "$D_SHARED_DIR"/dnode_rank.lock_r* 2>/dev/null || true
-rm -f "$P_SHARED_DIR"/master*.ip "$D_SHARED_DIR"/master*.ip 2>/dev/null || true
+[[ "$_only" == "pnode" || "$_only" == "both" ]] && rm -f "$P_SHARED_DIR"/pnode_rank.lock_r* "$P_SHARED_DIR"/master*.ip 2>/dev/null || true
+[[ "$_only" == "dnode" || "$_only" == "both" ]] && rm -f "$D_SHARED_DIR"/dnode_rank.lock_r* "$D_SHARED_DIR"/master*.ip 2>/dev/null || true
+[[ "$_only" == "dspark" ]] && rm -f "$DSPARK_SHARED_DIR"/*rank.lock_r* "$DSPARK_SHARED_DIR"/master*.ip 2>/dev/null || true
 
 echo "==== 完成（pod 保留）===="
 if [[ "$FAIL" != "0" ]]; then
