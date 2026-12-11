@@ -76,6 +76,14 @@ fi
 
 
 
+# 上下文并行：dspark 草稿是 GQA/MQA（16 个 KV head），开 DCP16 会被 vLLM 拒绝：
+#   "size 16 must be greater than total num kv heads 16 when enable decode context parallel for GQA/MQA draft model"
+# 所以默认不开（DCP_SIZE=1，只保留 prefill CP=1）；要开就 DCP_SIZE=16 CP_KV_INTERLEAVE=128。
+cp_args=(--prefill-context-parallel-size 1)
+if [[ "${DCP_SIZE:-1}" != "1" ]]; then
+  cp_args+=(--decode-context-parallel-size "${DCP_SIZE}" --cp-kv-cache-interleave-size "${CP_KV_INTERLEAVE:-128}")
+fi
+
 # dspark 投机配置
 spec_cfg="{\"num_speculative_tokens\": ${num_spec}, \"method\": \"dspark\", \"model\": \"${draft_model}\"}"
 
@@ -93,6 +101,7 @@ echo "data_parallel_size=$3  dp_args=${dp_args[*]:-<未传，单节点>}" >> $lo
 echo "additional_config=${add_cfg}" >> $log_file 2>&1
 echo "max_model_len=${MAX_MODEL_LEN:-524288}  max_num_seqs=${MAX_NUM_SEQS:-32}  max_num_batched_tokens=${MAX_BATCHED_TOKENS:-16384}" >> $log_file 2>&1
 echo "prefix_caching=${PREFIX_CACHING:-1}  determinism=${DETERMINISM:-<未设>}" >> $log_file 2>&1
+echo "dcp_size=${DCP_SIZE:-1}  cp_kv_interleave=${CP_KV_INTERLEAVE:-128}" >> $log_file 2>&1
 echo "max_num_batched_tokens=${MAX_BATCHED_TOKENS:-16384}  async_scheduling=${ASYNC_SCHEDULING:-1}" >> $log_file 2>&1
 echo "MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-<未设置>}  exists=$([[ -f "${MMC_LOCAL_CONFIG_PATH:-}" ]] && echo yes || echo no)" >> $log_file 2>&1
 ###################################
@@ -155,9 +164,7 @@ nohup vllm serve "$weights" \
  --max-num-seqs "${MAX_NUM_SEQS:-32}" \
  --trust-remote-code \
  --gpu-memory-utilization 0.85 \
- --prefill-context-parallel-size 1 \
- --decode-context-parallel-size 16 \
- --cp-kv-cache-interleave-size 128 \
+ "${cp_args[@]+"${cp_args[@]}"}" \
  --enforce-eager \
  "${prefix_args[@]+"${prefix_args[@]}"}" \
  --speculative-config "$spec_cfg" \
