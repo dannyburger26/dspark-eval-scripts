@@ -167,7 +167,7 @@ nohup vllm serve "$weights" \
  --max-num-batched-tokens "${MAX_BATCHED_TOKENS:-1024}" \
  --max-num-seqs 32 \
  --trust-remote-code \
- --gpu-memory-utilization 0.85 \
+ --gpu-memory-utilization "${GPU_MEM_UTIL:-0.85}" \
  "${async_args[@]+"${async_args[@]}"}" \
  --speculative-config "$spec_cfg" \
  "${comp_args[@]+"${comp_args[@]}"}" \

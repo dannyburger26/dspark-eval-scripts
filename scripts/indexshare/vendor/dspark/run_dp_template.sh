@@ -99,6 +99,7 @@ echo "tree_spec=${TREE_SPEC:-0}  spec_mode=${SPEC_MODE:-tree}  budget=${BUDGET:-
 echo "speculative_config=${spec_cfg}  reasoning_parser=${rp}  tool_call_parser=${tp}" >> $log_file 2>&1
 echo "data_parallel_size=$3  dp_args=${dp_args[*]:-<未传，单节点>}" >> $log_file 2>&1
 echo "additional_config=${add_cfg}" >> $log_file 2>&1
+echo "gpu_memory_utilization=${GPU_MEM_UTIL:-0.85}" >> $log_file 2>&1
 echo "max_model_len=${MAX_MODEL_LEN:-524288}  max_num_seqs=${MAX_NUM_SEQS:-32}  max_num_batched_tokens=${MAX_BATCHED_TOKENS:-16384}" >> $log_file 2>&1
 echo "prefix_caching=${PREFIX_CACHING:-1}  determinism=${DETERMINISM:-<未设>}" >> $log_file 2>&1
 echo "dcp_size=${DCP_SIZE:-1}  cp_kv_interleave=${CP_KV_INTERLEAVE:-128}" >> $log_file 2>&1
@@ -163,7 +164,7 @@ nohup vllm serve "$weights" \
  --max-num-batched-tokens "${MAX_BATCHED_TOKENS:-16384}" \
  --max-num-seqs "${MAX_NUM_SEQS:-32}" \
  --trust-remote-code \
- --gpu-memory-utilization 0.85 \
+ --gpu-memory-utilization "${GPU_MEM_UTIL:-0.85}" \
  "${cp_args[@]+"${cp_args[@]}"}" \
  --enforce-eager \
  "${prefix_args[@]+"${prefix_args[@]}"}" \
