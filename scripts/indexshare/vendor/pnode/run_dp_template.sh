@@ -37,6 +37,20 @@ else
   add_cfg='{"enable_cpu_binding": true, "enable_flashcomm1": true, "ascend_compilation_config": {"enable_npugraph_ex": true}}'
 fi
 
+# prefix caching：默认不传（保持原工程行为，vllm 默认开）；评测口径统一关 → PREFIX_CACHING=0
+prefix_args=()
+if [[ "${PREFIX_CACHING:-1}" == "0" ]]; then
+  prefix_args+=(--no-enable-prefix-caching)
+elif [[ "${PREFIX_CACHING:-1}" == "1" ]]; then
+  prefix_args+=(--enable-prefix-caching)
+fi
+
+# 确定性：strict/strict4 → HCCL_DETERMINISTIC=strict；true/1 → true；其它不设
+case "${DETERMINISM:-}" in
+  strict|strict4) export HCCL_DETERMINISTIC=strict ;;
+  true|1)         export HCCL_DETERMINISTIC=true ;;
+esac
+
 kv_args=()
 if [[ "${KV_TRANSFER:-on}" != "none" ]]; then
   kv_args+=(--kv-transfer-config "{
@@ -72,6 +86,7 @@ echo "speculative_config=${spec_cfg}  reasoning_parser=${rp}  tool_call_parser=$
 echo "kv_transfer=${KV_TRANSFER:-on}" >> $log_file 2>&1
 echo "additional_config=${add_cfg}" >> $log_file 2>&1
 echo "max_model_len=${MAX_MODEL_LEN:-524288}  max_num_seqs=${MAX_NUM_SEQS:-32}  max_num_batched_tokens=${MAX_BATCHED_TOKENS:-16384}" >> $log_file 2>&1
+echo "prefix_caching=${PREFIX_CACHING:-1}  determinism=${DETERMINISM:-<未设>}" >> $log_file 2>&1
 echo "max_num_batched_tokens=${MAX_BATCHED_TOKENS:-16384}  async_scheduling=${ASYNC_SCHEDULING:-1}" >> $log_file 2>&1
 echo "MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-<未设置>}  exists=$([[ -f "${MMC_LOCAL_CONFIG_PATH:-}" ]] && echo yes || echo no)" >> $log_file 2>&1
 ###################################
@@ -141,6 +156,7 @@ nohup vllm serve "$weights" \
  --decode-context-parallel-size 16 \
  --cp-kv-cache-interleave-size 128 \
  --enforce-eager \
+ "${prefix_args[@]+"${prefix_args[@]}"}" \
  --speculative-config "$spec_cfg" \
  --profiler-config '{"profiler": "torch", "torch_profiler_dir": "./vllm_profile", "torch_profiler_with_stack": false}' \
  --additional-config "$add_cfg" \
