@@ -12,24 +12,18 @@ source "$SELF_DIR/env.sh"
 source "$SELF_DIR/common.sh"
 
 PODS=("$P_MASTER" "$P_SLAVE" "$D_MASTER" "$D_SLAVE")
-LEAF_PATS=('VLLM::' 'EngineCore' 'DPCoordinator' 'multiproc' 'vllm')
+# 叶子优先顺序在 vendor/kill_engine.sh 里
 RESIDUAL_PAT='vllm|EngineCore|DPCoordinator|VLLM::|multiproc'
 
 echo "==== 停 proxy（P master pod）===="
 kexec "$P_MASTER" "bash '$PROXY_STOP'" 2>/dev/null || echo "[warn] proxy/stop.sh 执行失败或 proxy 未启动"
 
 echo "==== 停引擎（叶子优先：TERM → 5s → KILL）===="
+# 用独立脚本文件执行：直接 pkill -f 会把执行它的 bash -c 也匹配上并杀掉（exit 137），清不干净
+KILL_ENGINE_SH="${KILL_ENGINE_SH:-$SELF_DIR/vendor/kill_engine.sh}"
 for p in "${PODS[@]}"; do
   echo "[stop] $p"
-  for pat in "${LEAF_PATS[@]}"; do
-    kexec "$p" "pkill -15 -f '$pat' 2>/dev/null || true"
-  done
-done
-sleep 5
-for p in "${PODS[@]}"; do
-  for pat in "${LEAF_PATS[@]}"; do
-    kexec "$p" "pkill -9 -f '$pat' 2>/dev/null || true"
-  done
+  kexec "$p" "bash '$KILL_ENGINE_SH'" 2>/dev/null || echo "[warn] $p 清理脚本执行失败"
 done
 
 echo "==== 复查 ===="
