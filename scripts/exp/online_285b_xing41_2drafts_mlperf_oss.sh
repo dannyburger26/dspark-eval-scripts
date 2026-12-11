@@ -29,7 +29,10 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]
 
 # 主模型：必须放在 source 之前 —— common.sh 加载 env 文件时**只补未设置的变量**，
 # 所以这里设的值不会被 env/server2.env 里的旧 MODEL_PATH 覆盖。
-MODEL_PATH="${MAIN_MODEL:-/hpfs/huawei/lzx/weights/Xing4.1-Preview-RL-1114}"
+# ⚠️ 必须 export：服务是在子进程里起的（online_start → bash start_treedspark.sh start），
+#    而 online_start 只给 DRAFT_PATH/TP/... 显式传值，MODEL_PATH 靠继承；不 export 的话
+#    子进程拿不到，会回落到 start_treedspark.sh 的占位默认值 /path/to/target-model-29b。
+export MODEL_PATH="${MAIN_MODEL:-/hpfs/huawei/lzx/weights/Xing4.1-Preview-RL-1114}"
 
 source "$(dirname "$SELF")/../lib/online_core.sh"
 core_bg online_285b_xing41_2drafts_mlperf_oss "$@"
