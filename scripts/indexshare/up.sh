@@ -78,7 +78,7 @@ start_engine() {  # start_engine <role> <node_type> <port> <engine_id> <pod>
   echo "[engine] $node_type/$role  pod=$pod  ip=$pod_ip  port=$port  engine_id=$eid  start=$start_sh"
   # ⚠️ kubectl exec 不会把宿主机的环境变量带进 pod，所以权重/投机层数/index share 等必须显式转发，
   #    否则模板只会用 pod_env.sh 里的默认值（之前 INDEX_SHARE_FOR_MTP_ITERATION=none 就是这样失效的）。
-  kexec "$pod" "source '$POD_ENV' && INDEXSHARE_DIR='$INDEXSHARE_DIR' SHARED_DIR='$shared' LAUNCH_PY_DIR='$launch_dir' LOCAL_IP='$pod_ip' NIC_NAME='${NIC_NAME:-}' MODEL_PATH='$MODEL_PATH' NUM_SPEC='$NUM_SPEC' NUM_SPECULATIVE_TOKENS='${NUM_SPECULATIVE_TOKENS:-$NUM_SPEC}' SERVED_MODEL_NAME='${SERVED_MODEL_NAME:-}' INDEX_SHARE_FOR_MTP_ITERATION='${INDEX_SHARE_FOR_MTP_ITERATION:-true}' MMC_LOCAL_CONFIG_PATH='${MMC_LOCAL_CONFIG_PATH:-}' CLEAN_LFK_CACHE='${CLEAN_LFK_CACHE:-0}' USE_FASTOKENS='${USE_FASTOKENS:-0}' bash '$start_sh' $role $port $eid" \
+  kexec "$pod" "source '$POD_ENV' && INDEXSHARE_DIR='$INDEXSHARE_DIR' SHARED_DIR='$shared' LAUNCH_PY_DIR='$launch_dir' LOCAL_IP='$pod_ip' NIC_NAME='${NIC_NAME:-}' MODEL_PATH='$MODEL_PATH' NUM_SPEC='$NUM_SPEC' NUM_SPECULATIVE_TOKENS='${NUM_SPECULATIVE_TOKENS:-$NUM_SPEC}' SERVED_MODEL_NAME='${SERVED_MODEL_NAME:-}' INDEX_SHARE_FOR_MTP_ITERATION='${INDEX_SHARE_FOR_MTP_ITERATION:-true}' MMC_LOCAL_CONFIG_PATH='${MMC_LOCAL_CONFIG_PATH:-}' CLEAN_LFK_CACHE='${CLEAN_LFK_CACHE:-0}' USE_FASTOKENS='${USE_FASTOKENS:-0}' REASONING_PARSER='${REASONING_PARSER:-xing4_0}' TOOL_CALL_PARSER='${TOOL_CALL_PARSER:-xing4_0}' bash '$start_sh' $role $port $eid" \
     || { echo "[ERR] 启动失败: $pod"; return 1; }
 }
 

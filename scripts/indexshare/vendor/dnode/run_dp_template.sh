@@ -18,6 +18,15 @@ num_spec="${NUM_SPEC:-5}"
 index_share="${INDEX_SHARE_FOR_MTP_ITERATION:-true}"
 served_name="${SERVED_MODEL_NAME:-TeleChat3-285B}"
 
+# reasoning / tool parser：默认 xing4_0（与权重配套）。
+# 但这版 vllm 的 xing4_0 插件可能 import 失败（ModuleNotFoundError: vllm.entrypoints.generate.base.protocol），
+# 用 REASONING_PARSER=none / TOOL_CALL_PARSER=none 去掉（代价：输出不做 reasoning/tool 结构化解析）。
+rp="${REASONING_PARSER:-xing4_0}"
+tp="${TOOL_CALL_PARSER:-xing4_0}"
+parser_args=()
+[[ "$rp" != "none" ]] && parser_args+=(--reasoning-parser "$rp")
+[[ "$tp" != "none" ]] && parser_args+=(--enable-auto-tool-choice --tool-call-parser "$tp")
+
 # speculative-config：默认带 index_share_for_mtp_iteration；
 # 若这版 vllm 的 SpeculativeConfig 不认这个字段（会报 unexpected_keyword_argument），
 # 用 INDEX_SHARE_FOR_MTP_ITERATION=none 去掉它先跑起来（注意：Index Share for MTP 迭代就不会生效）。
@@ -35,7 +44,7 @@ echo "master_ip is ${5}" >> $log_file 2>&1
 echo "nic_name is ${nic_name}" >> $log_file 2>&1
 echo "local_ip is ${local_ip}" >> $log_file 2>&1
 echo "weights is ${weights}  num_spec=${num_spec}  index_share=${index_share}  served=${served_name}" >> $log_file 2>&1
-echo "speculative_config=${spec_cfg}" >> $log_file 2>&1
+echo "speculative_config=${spec_cfg}  reasoning_parser=${rp}  tool_call_parser=${tp}" >> $log_file 2>&1
 echo "MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-<未设置>}  exists=$([[ -f "${MMC_LOCAL_CONFIG_PATH:-}" ]] && echo yes || echo no)" >> $log_file 2>&1
 ###################################
 
@@ -105,9 +114,7 @@ nohup vllm serve "$weights" \
  --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes":[1,2,4,8,16,32,64]}' \
  --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true, "ascend_compilation_config": {"enable_npugraph_ex": true}}' \
  --uvicorn-log-level "error" \
- --reasoning-parser xing4_0 \
- --enable-auto-tool-choice \
- --tool-call-parser xing4_0 \
+ "${parser_args[@]+"${parser_args[@]}"}" \
  --chat-template "$weights/chat_template.jinja" \
  --tokenizer-mode hf \
  --enable-prompt-tokens-details \
