@@ -119,6 +119,12 @@ fi
 if curl -sf --noproxy '*' "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
   echo "[svc] 端口 $PORT 已有健康服务，直接复用"
 else
+  # 上一次失败的 vllm 可能还占着 NPU / 端口，先报出来（不清，只提示）
+  if pgrep -f "vllm serve" >/dev/null 2>&1; then
+    echo "[warn] 机器上已有 vllm serve 进程，可能占着 NPU 或端口 ${PORT}："
+    pgrep -af "vllm serve" 2>/dev/null | cut -c1-150 | sed 's/^/       /'
+    echo "       如果是上次失败的残留，先清：WORK_ROOT=/hpfs/yfb bash scripts/start_treedspark.sh stop"
+  fi
   echo "[svc] 启动中，日志 $TATEST_DIR/$LOG"
   nohup "${SERVE_CMD[@]}" > "$LOG" 2>&1 &
   echo $! > "$PIDF"
@@ -126,7 +132,10 @@ else
   t0=$(date +%s)
   until curl -sf --noproxy '*' "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; do
     if ! kill -0 "$(cat "$PIDF")" 2>/dev/null; then
-      echo "[ERR] 服务进程已退出，日志尾部："; tail -40 "$LOG"; exit 1
+      echo "[ERR] 服务进程已退出（$(date '+%F %T')），日志尾部："; tail -40 "$LOG"
+      echo "---- 日志里的 ERROR 行 ----"
+      grep -E "ERROR|Error|Traceback|ValueError|RuntimeError|OutOfMemory|address already in use" "$LOG" | tail -20 || true
+      exit 1
     fi
     if (( $(date +%s) - t0 > READY_TIMEOUT_S )); then
       echo "[ERR] 等 ready 超时 ${READY_TIMEOUT_S}s，日志尾部："; tail -40 "$LOG"; exit 1
@@ -194,4 +203,4 @@ else
 fi
 
 echo "==== 完成：报告与 metrics 在 $TATEST_DIR ===="
-ls -1t "$TATEST_DIR"/teleagi_benchmark_report_*.md 2>/dev/null | head -3
+ls -1t "$TATEST_DIR"/teleagi_benchmark_report_*.md 2>/dev/null | head -3 || true
