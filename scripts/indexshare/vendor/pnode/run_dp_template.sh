@@ -28,6 +28,15 @@ parser_args=()
 [[ "$tp" != "none" ]] && parser_args+=(--enable-auto-tool-choice --tool-call-parser "$tp")
 
 # kv-transfer（Mooncake PD 分离）：KV_TRANSFER=none 时不传，引擎就是普通 vllm serve（不需要 D 侧 / MMC）。
+# additional-config：原模板的三项 + 可注入的额外字段。
+# 例：EXTRA_ADDITIONAL_CONFIG='"enable_sparse_sfa_c8": false, "enable_sparse_li_c8": false'
+extra_add="${EXTRA_ADDITIONAL_CONFIG:-}"
+if [[ -n "$extra_add" ]]; then
+  add_cfg="{\"enable_cpu_binding\": true, \"enable_flashcomm1\": true, \"ascend_compilation_config\": {\"enable_npugraph_ex\": true}, ${extra_add}}"
+else
+  add_cfg='{"enable_cpu_binding": true, "enable_flashcomm1": true, "ascend_compilation_config": {"enable_npugraph_ex": true}}'
+fi
+
 kv_args=()
 if [[ "${KV_TRANSFER:-on}" != "none" ]]; then
   kv_args+=(--kv-transfer-config "{
@@ -61,6 +70,7 @@ echo "nic_name is ${nic_name}" >> $log_file 2>&1
 echo "weights is ${weights}  num_spec=${num_spec}  index_share=${index_share}  served=${served_name}" >> $log_file 2>&1
 echo "speculative_config=${spec_cfg}  reasoning_parser=${rp}  tool_call_parser=${tp}" >> $log_file 2>&1
 echo "kv_transfer=${KV_TRANSFER:-on}" >> $log_file 2>&1
+echo "additional_config=${add_cfg}" >> $log_file 2>&1
 echo "max_num_batched_tokens=${MAX_BATCHED_TOKENS:-16384}  async_scheduling=${ASYNC_SCHEDULING:-1}" >> $log_file 2>&1
 echo "MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-<未设置>}  exists=$([[ -f "${MMC_LOCAL_CONFIG_PATH:-}" ]] && echo yes || echo no)" >> $log_file 2>&1
 ###################################
@@ -132,7 +142,7 @@ nohup vllm serve "$weights" \
  --enforce-eager \
  --speculative-config "$spec_cfg" \
  --profiler-config '{"profiler": "torch", "torch_profiler_dir": "./vllm_profile", "torch_profiler_with_stack": false}' \
- --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true, "ascend_compilation_config": {"enable_npugraph_ex": true}}' \
+ --additional-config "$add_cfg" \
  --uvicorn-log-level "error" \
  "${parser_args[@]+"${parser_args[@]}"}" \
  --chat-template "$weights/chat_template.jinja" \
