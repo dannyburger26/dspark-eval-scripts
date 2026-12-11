@@ -41,6 +41,20 @@ for p in "$P_MASTER" "$P_SLAVE" "$D_MASTER" "$D_SLAVE"; do
 done
 echo "[ok] pod 内可见 vendor 脚本 / launch_online_dp.py / proxy 实现 / 权重"
 
+# 2.4) MMC（MemCache）检查：默认只告警；REQUIRE_MMC=1 时不满足直接退出
+mmc_cfg="${MMC_LOCAL_CONFIG_PATH:-$INDEXSHARE_DIR/mmc/config/mmc-local-0.conf}"
+if kexec "$P_MASTER" "test -f '$mmc_cfg'" 2>/dev/null; then mmc_ok=1; else mmc_ok=0; fi
+mmc_proc="$(kexec "$P_MASTER" "ps -ef | grep -E 'mmc_local|MetaService' | grep -v grep | wc -l" 2>/dev/null || echo 0)"
+mmc_proc="${mmc_proc//[[:space:]]/}"
+if [[ "$mmc_ok" == "1" && "$mmc_proc" != "0" ]]; then
+  echo "[ok] MMC 就绪（config=$mmc_cfg，进程 $mmc_proc 个）"
+else
+  echo "[warn] MMC 未就绪：config 存在=$mmc_ok（$mmc_cfg），进程=$mmc_proc"
+  echo "       引擎若报连不上缓存池，先起 MemCache 或用 MMC_LOCAL_CONFIG_PATH 指到正确配置；"
+  echo "       要让本脚本在 MMC 缺失时直接退出：REQUIRE_MMC=1"
+  [[ "${REQUIRE_MMC:-0}" == "1" ]] && exit 1
+fi
+
 # 2.5) 清掉过期的 master ip / rank 锁（否则 slave 会立刻读到上一次运行的 master IP）
 kexec "$P_MASTER" "rm -f '$P_SHARED_DIR'/master*.ip '$P_SHARED_DIR'/*rank.lock_r* 2>/dev/null || true"
 kexec "$D_MASTER" "rm -f '$D_SHARED_DIR'/master*.ip '$D_SHARED_DIR'/*rank.lock_r* 2>/dev/null || true"

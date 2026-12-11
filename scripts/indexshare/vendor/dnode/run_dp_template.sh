@@ -26,6 +26,7 @@ echo "master_ip is ${5}" >> $log_file 2>&1
 echo "nic_name is ${nic_name}" >> $log_file 2>&1
 echo "local_ip is ${local_ip}" >> $log_file 2>&1
 echo "weights is ${weights}  num_spec=${num_spec}  index_share=${index_share}  served=${served_name}" >> $log_file 2>&1
+echo "MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-<未设置>}  exists=$([[ -f "${MMC_LOCAL_CONFIG_PATH:-}" ]] && echo yes || echo no)" >> $log_file 2>&1
 ###################################
 
 export HCCL_IF_IP=$local_ip
