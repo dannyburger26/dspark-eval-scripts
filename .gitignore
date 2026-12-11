@@ -30,3 +30,5 @@ local_paths.sh
 # 服务器上转换/生成的数据集（体积大，不入库）
 datasets/
 *.jsonl
+# 客户回放压测（ta-test）的本地工作目录：转换后的流量、config、metrics、报告
+tatest/
