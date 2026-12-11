@@ -27,6 +27,22 @@ parser_args=()
 [[ "$rp" != "none" ]] && parser_args+=(--reasoning-parser "$rp")
 [[ "$tp" != "none" ]] && parser_args+=(--enable-auto-tool-choice --tool-call-parser "$tp")
 
+# D 侧 cudagraph：spec-decode 要求 capture shape 是 (num_spec+1) 的倍数，序列并行要求是 TP(16) 的倍数。
+# 原模板写死 [1,2,4,8,16,32,64]，在 num_spec=5（→6）时和 16 没有公倍数 → 引擎报
+#   "Can't determine cudagraph shapes that are both a multiple of 6 ... and 16 ..."
+# 默认关掉图捕获（最稳，链路验证够用）；要开就 CUDAGRAPH_MODE=FULL_DECODE_ONLY，
+# capture_sizes 默认取 lcm(num_spec+1, 16) 的 1/2 倍（num_spec=5 → [48, 96]），也可用 CUDAGRAPH_CAPTURE_SIZES 覆盖。
+gcd() { local a=$1 b=$2 t; while (( b )); do t=$((a % b)); a=$b; b=$t; done; echo "$a"; }
+lcm() { local a=$1 b=$2; echo $(( a * b / $(gcd "$a" "$b") )); }
+cg_mode="${CUDAGRAPH_MODE:-none}"
+cg_sizes="${CUDAGRAPH_CAPTURE_SIZES:-}"
+if [[ -z "$cg_sizes" ]]; then
+  base=$(lcm $((num_spec + 1)) 16)
+  cg_sizes="[$((base)), $((base * 2))]"
+fi
+comp_args=()
+[[ "$cg_mode" != "none" ]] && comp_args+=(--compilation-config "{\"cudagraph_mode\": \"${cg_mode}\", \"cudagraph_capture_sizes\": ${cg_sizes}}")
+
 # speculative-config：默认带 index_share_for_mtp_iteration；
 # 若这版 vllm 的 SpeculativeConfig 不认这个字段（会报 unexpected_keyword_argument），
 # 用 INDEX_SHARE_FOR_MTP_ITERATION=none 去掉它先跑起来（注意：Index Share for MTP 迭代就不会生效）。
@@ -45,6 +61,7 @@ echo "nic_name is ${nic_name}" >> $log_file 2>&1
 echo "local_ip is ${local_ip}" >> $log_file 2>&1
 echo "weights is ${weights}  num_spec=${num_spec}  index_share=${index_share}  served=${served_name}" >> $log_file 2>&1
 echo "speculative_config=${spec_cfg}  reasoning_parser=${rp}  tool_call_parser=${tp}" >> $log_file 2>&1
+echo "cudagraph_mode=${cg_mode}  cudagraph_capture_sizes=${cg_sizes}" >> $log_file 2>&1
 echo "MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-<未设置>}  exists=$([[ -f "${MMC_LOCAL_CONFIG_PATH:-}" ]] && echo yes || echo no)" >> $log_file 2>&1
 ###################################
 
@@ -111,7 +128,7 @@ nohup vllm serve "$weights" \
  --gpu-memory-utilization 0.85 \
  --async-scheduling \
  --speculative-config "$spec_cfg" \
- --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes":[1,2,4,8,16,32,64]}' \
+ "${comp_args[@]+"${comp_args[@]}"}" \
  --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true, "ascend_compilation_config": {"enable_npugraph_ex": true}}' \
  --uvicorn-log-level "error" \
  "${parser_args[@]+"${parser_args[@]}"}" \
