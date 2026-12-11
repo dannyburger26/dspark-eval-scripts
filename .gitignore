@@ -37,3 +37,4 @@ tatest/
 scripts/indexshare/vendor/*/master*.ip
 scripts/indexshare/vendor/*/*.lock*
 scripts/indexshare/vendor/proxy/proxy.log
+scripts/indexshare/vendor/**/*.log

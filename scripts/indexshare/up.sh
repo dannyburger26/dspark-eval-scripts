@@ -40,6 +40,11 @@ for p in "$P_MASTER" "$P_SLAVE" "$D_MASTER" "$D_SLAVE"; do
 done
 echo "[ok] pod 内可见 vendor 脚本 / launch_online_dp.py / proxy 实现 / 权重"
 
+# 2.5) 清掉过期的 master ip / rank 锁（否则 slave 会立刻读到上一次运行的 master IP）
+kexec "$P_MASTER" "rm -f '$P_SHARED_DIR'/master*.ip '$P_SHARED_DIR'/*rank.lock_r* 2>/dev/null || true"
+kexec "$D_MASTER" "rm -f '$D_SHARED_DIR'/master*.ip '$D_SHARED_DIR'/*rank.lock_r* 2>/dev/null || true"
+echo "[ok] 已清理过期 master ip / rank 锁"
+
 # 3) 起引擎（先 P 后 D）；已在跑就跳过
 start_engine() {  # start_engine <role> <node_type> <port> <engine_id> <pod>
   local role="$1" node_type="$2" port="$3" eid="$4" pod="$5"
