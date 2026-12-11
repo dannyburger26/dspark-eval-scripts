@@ -18,6 +18,15 @@ num_spec="${NUM_SPEC:-5}"
 index_share="${INDEX_SHARE_FOR_MTP_ITERATION:-true}"
 served_name="${SERVED_MODEL_NAME:-TeleChat3-285B}"
 
+# speculative-config：默认带 index_share_for_mtp_iteration；
+# 若这版 vllm 的 SpeculativeConfig 不认这个字段（会报 unexpected_keyword_argument），
+# 用 INDEX_SHARE_FOR_MTP_ITERATION=none 去掉它先跑起来（注意：Index Share for MTP 迭代就不会生效）。
+if [[ "${INDEX_SHARE_FOR_MTP_ITERATION:-true}" == "none" ]]; then
+  spec_cfg="{\"method\": \"mtp\", \"num_speculative_tokens\": ${num_spec}}"
+else
+  spec_cfg="{\"method\": \"mtp\", \"num_speculative_tokens\": ${num_spec}, \"index_share_for_mtp_iteration\": ${index_share}}"
+fi
+
 ##################################
 # 日志落工程目录（SHARED_DIR = $INDEXSHARE_DIR/pnode），与原工程一致
 current_dir="${SHARED_DIR:-$(cd $(dirname $0);pwd)}"
@@ -26,6 +35,7 @@ echo "master_ip is ${5}" >> $log_file 2>&1
 echo "local_ip is ${local_ip}" >> $log_file 2>&1
 echo "nic_name is ${nic_name}" >> $log_file 2>&1
 echo "weights is ${weights}  num_spec=${num_spec}  index_share=${index_share}  served=${served_name}" >> $log_file 2>&1
+echo "speculative_config=${spec_cfg}" >> $log_file 2>&1
 echo "MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-<未设置>}  exists=$([[ -f "${MMC_LOCAL_CONFIG_PATH:-}" ]] && echo yes || echo no)" >> $log_file 2>&1
 ###################################
 
@@ -88,7 +98,7 @@ nohup vllm serve "$weights" \
  --decode-context-parallel-size 16 \
  --cp-kv-cache-interleave-size 128 \
  --enforce-eager \
- --speculative-config "{\"method\": \"mtp\", \"num_speculative_tokens\": ${num_spec}, \"index_share_for_mtp_iteration\": ${index_share}}" \
+ --speculative-config "$spec_cfg" \
  --profiler-config '{"profiler": "torch", "torch_profiler_dir": "./vllm_profile", "torch_profiler_with_stack": false}' \
  --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true, "ascend_compilation_config": {"enable_npugraph_ex": true}}' \
  --uvicorn-log-level "error" \
