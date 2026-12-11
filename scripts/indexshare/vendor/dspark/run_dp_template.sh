@@ -43,6 +43,14 @@ cg_sizes="${CUDAGRAPH_SIZES:-$default_sizes}"
 cg_mode="${CUDAGRAPH_MODE:-FULL_DECODE_ONLY}"
 
 # ---- speculative / compilation / additional config ----
+# 数据并行：$3=0 时**完全不传** --data-parallel-*。
+# 单节点（DP_SIZE=0）必须这样：dp_size=1 时 vLLM 不启动 DP coordinator，
+# 但 EngineCore 仍会去连 --data-parallel-address:<rpc_port> 的 TCP store → 卡死在 create_tcp_store。
+dp_args=()
+if [[ "$3" != "0" ]]; then
+  dp_args+=(--data-parallel-size "$3" --data-parallel-rank "$4" --data-parallel-address "$5" --data-parallel-rpc-port "$6")
+fi
+
 spec_cfg="{\"num_speculative_tokens\": ${num_spec}, \"method\": \"dspark\", \"model\": \"${draft_model}\"}"
 if [[ "$cg_mode" == "none" ]]; then
   compile_cfg='{"cudagraph_mode": "NONE"}'
@@ -147,10 +155,7 @@ export PYTHONHASHSEED=0
 nohup vllm serve "$main_model" \
  --host 0.0.0.0 \
  --port $2 \
- --data-parallel-size $3 \
- --data-parallel-rank $4 \
- --data-parallel-address $5 \
- --data-parallel-rpc-port $6 \
+ "${dp_args[@]+"${dp_args[@]}"}" \
  --tensor-parallel-size $7 \
  --seed 1024 \
  --served-model-name "$served_name" \

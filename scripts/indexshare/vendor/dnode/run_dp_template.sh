@@ -41,6 +41,14 @@ else
   add_cfg='{"enable_cpu_binding": true, "enable_flashcomm1": true, "ascend_compilation_config": {"enable_npugraph_ex": true}}'
 fi
 
+# 数据并行：$3=0 时**完全不传** --data-parallel-*。
+# 单节点（DP_SIZE=0）必须这样：dp_size=1 时 vLLM 不启动 DP coordinator，
+# 但 EngineCore 仍会去连 --data-parallel-address:<rpc_port> 的 TCP store → 卡死在 create_tcp_store。
+dp_args=()
+if [[ "$3" != "0" ]]; then
+  dp_args+=(--data-parallel-size "$3" --data-parallel-rank "$4" --data-parallel-address "$5" --data-parallel-rpc-port "$6")
+fi
+
 kv_args=()
 if [[ "${KV_TRANSFER:-on}" != "none" ]]; then
   kv_args+=(--kv-transfer-config "{
@@ -95,6 +103,7 @@ echo "local_ip is ${local_ip}" >> $log_file 2>&1
 echo "weights is ${weights}  num_spec=${num_spec}  index_share=${index_share}  served=${served_name}" >> $log_file 2>&1
 echo "speculative_config=${spec_cfg}  reasoning_parser=${rp}  tool_call_parser=${tp}" >> $log_file 2>&1
 echo "kv_transfer=${KV_TRANSFER:-on}" >> $log_file 2>&1
+echo "data_parallel_size=$3  dp_args=${dp_args[*]:-<未传，单节点>}" >> $log_file 2>&1
 echo "additional_config=${add_cfg}" >> $log_file 2>&1
 echo "max_num_batched_tokens=${MAX_BATCHED_TOKENS:-1024}  async_scheduling=${ASYNC_SCHEDULING:-1}" >> $log_file 2>&1
 echo "cudagraph_mode=${cg_mode}  cudagraph_capture_sizes=${cg_sizes}" >> $log_file 2>&1
@@ -145,10 +154,7 @@ fi
 nohup vllm serve "$weights" \
  --host 0.0.0.0 \
  --port $2 \
- --data-parallel-size $3 \
- --data-parallel-rank $4 \
- --data-parallel-address $5 \
- --data-parallel-rpc-port $6 \
+ "${dp_args[@]+"${dp_args[@]}"}" \
  --tensor-parallel-size $7 \
  --prefill-context-parallel-size 1 \
  --decode-context-parallel-size 16 \
