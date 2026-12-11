@@ -126,11 +126,12 @@ RUN_TAG="${RUN_TAG:-treedspark}"
 LOG_DIR="${LOG_DIR:-${WORK_ROOT}/logs/treedspark}"
 TS="$(date +%m%d-%H%M%S)"
 LOG_FILE="${LOG_DIR}/test-${TS}-${RUN_TAG}.txt"
-# 绝对路径：相对路径依赖调用方的 CWD，exp 脚本换个目录跑就会 "no PID file" → stop 杀不掉服务
-PID_FILE="${WORK_ROOT}/.vllm-${PORT}.pid"
+# 绝对路径：相对路径依赖调用方的 CWD，exp 脚本换个目录跑就会 "no PID file" → stop 杀不掉服务。
+# 可被覆盖：online_core.sh 会传 run 专属路径，避免同机多个 run 互相覆盖同一个 PID 文件。
+PID_FILE="${PID_FILE:-${WORK_ROOT}/.vllm-${PORT}.pid}"
 # LOG_FILE is timestamped and recomputed on every run, so persist the real log
 # path; otherwise log/status would tail a non-existent file.
-LOG_PTR="${WORK_ROOT}/.vllm-${PORT}.logpath"
+LOG_PTR="${LOG_PTR:-${WORK_ROOT}/.vllm-${PORT}.logpath}"
 # Refuse to start if another vllm job is already running (avoid stealing NPU and
 # OOM-ing their task). Override with ALLOW_SHARED_NPU=1.
 ALLOW_SHARED_NPU="${ALLOW_SHARED_NPU:-0}"
@@ -182,6 +183,79 @@ sweep_leftover_vllm() {
   if [[ "$mode" != "kill" && $n -gt 0 ]]; then
     echo "[STOP] 共 $n 个候选。确认都是你自己的服务后再跑：SWEEP_LEFTOVER=kill bash $0 stop"
   fi
+}
+
+# 递归列出某进程的子孙（先深层后浅层），用于「主进程被杀后收尾它的 worker」
+collect_descendants() {
+  local p="$1" c
+  for c in $(pgrep -P "$p" 2>/dev/null || true); do
+    collect_descendants "$c"
+    echo "$c"
+  done
+}
+
+# 从 npu-smi info 的进程表里取出 PID（字段里所有纯数字且 >1 的都当候选，随后用 ps 校验）
+npu_pids() {
+  command -v npu-smi >/dev/null 2>&1 || return 0
+  npu-smi info 2>/dev/null | awk -F'|' '
+    NF>=3 {
+      p=$3; gsub(/[ \t]/,"",p);
+      if (p ~ /^[0-9]+$/ && p+0>1) { print p; next }
+      if ($0 ~ /VLLM|python|Engine|Worker|vllm/) {
+        for(i=2;i<=NF;i++){g=$i; gsub(/[ \t]/,"",g); if (g ~ /^[0-9]+$/ && g+0>1) print g}
+      }
+    }' | sort -un
+}
+
+# 判定某个 PID 是不是「我们这个服务」的：
+#   1) 它自己的 cmdline 里带主模型或草稿路径；或
+#   2) 沿 PPID 往上能找到 cmdline 带主模型/草稿路径的 vllm serve / vllm.entrypoints。
+# 都不是 → 可能是别的容器/任务，只报告不动它。
+is_ours_pid() {
+  local pid="$1" args ppid pargs p i
+  args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+  [[ -n "$args" ]] || return 1
+  [[ -n "$MODEL_PATH" && "$args" == *"$MODEL_PATH"* ]] && return 0
+  [[ -n "$DRAFT_PATH" && "$args" == *"$DRAFT_PATH"* ]] && return 0
+  p="$pid"
+  for i in $(seq 1 12); do
+    ppid="$(ps -p "$p" -o ppid= 2>/dev/null | tr -d ' ' || true)"
+    [[ -n "$ppid" && "$ppid" != "0" && "$ppid" != "1" ]] || break
+    pargs="$(ps -p "$ppid" -o args= 2>/dev/null || true)"
+    if [[ "$pargs" == *"vllm serve"* || "$pargs" == *"vllm.entrypoints"* ]]; then
+      [[ -n "$MODEL_PATH" && "$pargs" == *"$MODEL_PATH"* ]] && return 0
+      [[ -n "$DRAFT_PATH" && "$pargs" == *"$DRAFT_PATH"* ]] && return 0
+    fi
+    p="$ppid"
+  done
+  return 1
+}
+
+# 用 npu-smi 找出仍占着 NPU 的进程，按 PID 清理「我们的」那些；别人的只报告。
+# KILL_NPU_ALL=1 时连别人的一起杀（只在独占机器上用）。
+stop_by_npu_smi() {
+  command -v npu-smi >/dev/null 2>&1 || return 0
+  local pids ours="" others="" p
+  pids="$(npu_pids)"
+  if [[ -z "$pids" ]]; then echo "[STOP] npu-smi：没有进程占用 NPU"; return 0; fi
+  for p in $pids; do
+    if is_ours_pid "$p"; then ours="$ours $p"; else others="$others $p"; fi
+  done
+  if [[ -n "$others" ]]; then
+    echo "[STOP] npu-smi 上这些进程不是我们的（不动）："
+    for p in $others; do
+      echo "         $(ps -p "$p" -o pid=,ppid=,etime=,args= 2>/dev/null | cut -c1-140)"
+    done
+  fi
+  if [[ "${KILL_NPU_ALL:-0}" == "1" && -n "$others" ]]; then
+    echo "[STOP] KILL_NPU_ALL=1 → 连同上面这些一起杀"
+    ours="$ours $others"
+  fi
+  if [[ -z "$ours" ]]; then echo "[STOP] npu-smi：没有属于我们的残留进程"; return 0; fi
+  echo "[STOP] npu-smi：清理我们的残留进程：$ours"
+  for p in $ours; do kill "$p" 2>/dev/null || true; done
+  sleep 5
+  for p in $ours; do kill -9 "$p" 2>/dev/null || true; done
 }
 
 # Read the real log path for this run (fall back to the current timestamp name).
@@ -327,7 +401,8 @@ start() {
     > "$LOG_FILE" 2>&1 &
 
   local pid=$!
-  echo "$pid" > "$PID_FILE"
+  # 第 1 行 PID，第 2 行进程启动时间：stop 时用它确认「还是同一个进程」（容器里 PID 复用很快）
+  { echo "$pid"; ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//'; } > "$PID_FILE"
   echo "$LOG_FILE" > "$LOG_PTR"
   echo "[START] PID=$pid"
   echo "    logs   : $0 log"
@@ -357,35 +432,78 @@ start() {
 
 stop() {
   stop_by_pidfile || true
+  stop_by_npu_smi
   sweep_leftover_vllm
 }
 
+# 按 PID 文件停：优先 run 专属路径，找不到再回退到全局 ${WORK_ROOT}/.vllm-${PORT}.pid
 stop_by_pidfile() {
-  [[ -f "$PID_FILE" ]] || { echo "no PID file; service probably not started"; return 0; }
-  local pid; pid="$(cat "$PID_FILE")"
+  local f
+  for f in "$PID_FILE" "${WORK_ROOT}/.vllm-${PORT}.pid"; do
+    [[ -f "$f" ]] || continue
+    _stop_one_pidfile "$f"
+    return $?
+  done
+  echo "no PID file; service probably not started"
+  return 0
+}
+
+_stop_one_pidfile() {
+  local f="$1" pid lstart_rec lstart_now kids="" k i same=1
+  pid="$(head -1 "$f" 2>/dev/null | tr -d '[:space:]')"
+  lstart_rec="$(sed -n '2p' "$f" 2>/dev/null | sed 's/^[[:space:]]*//')"
+  if [[ -z "$pid" ]]; then echo "[STOP] $f 内容异常，清理"; rm -f "$f" "$LOG_PTR"; return 0; fi
 
   if ! kill -0 "$pid" 2>/dev/null; then
-    echo "process $pid already gone; cleaning state files"; rm -f "$PID_FILE" "$LOG_PTR"; return 0
-  fi
-  if ! verify_pid "$pid"; then
-    echo "[STOP] refused to kill: PID $pid is not our vllm (port $PORT mismatch)"
-    echo "       that PID is actually: $(pid_identity "$pid")"
-    echo "       likely the original process exited and PID was reused; cleaning state only, no signal sent."
-    rm -f "$PID_FILE" "$LOG_PTR"
-    return 1
+    echo "process $pid already gone; cleaning state files"; rm -f "$f" "$LOG_PTR"; return 0
   fi
 
-  echo "stopping PID=$pid (verified as our vllm serve --port $PORT)"
-  kill "$pid"
-  for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-  if kill -0 "$pid" 2>/dev/null; then
-    # re-verify before escalating to kill -9
-    verify_pid "$pid" && { echo "force kill -9"; kill -9 "$pid"; } \
-      || echo "[STOP] PID changed owner, skipping kill -9"
+  # 身份校验：优先用启动时间（PID 复用后必然不同）；老格式没有第 2 行时退回 cmdline 校验
+  if [[ -n "$lstart_rec" ]]; then
+    lstart_now="$(ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//')"
+    if [[ "$lstart_now" != "$lstart_rec" ]]; then
+      echo "[STOP] PID $pid 已被复用（启动时间 '$lstart_now' ≠ 记录 '$lstart_rec'），不发信号，只清理状态文件"
+      rm -f "$f" "$LOG_PTR"; return 1
+    fi
+    echo "stopping PID=$pid (启动时间校验通过: $lstart_now)"
+  else
+    if ! verify_pid "$pid"; then
+      echo "[STOP] refused to kill: PID $pid is not our vllm (port $PORT mismatch)"
+      echo "       that PID is actually: $(pid_identity "$pid")"
+      rm -f "$f" "$LOG_PTR"; return 1
+    fi
+    echo "stopping PID=$pid (verified as our vllm serve --port $PORT)"
   fi
+
+  # 先记下子孙（worker），主进程死后它们会被 reparent，之后按 PID 收尾
+  kids="$(collect_descendants "$pid" | tr '\n' ' ')"
+
+  kill "$pid" 2>/dev/null || true
+  for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$pid" 2>/dev/null; then
+    # 以前这里会因为 cmdline 变了而放弃 -9；现在只要还是同一个进程（PID + 启动时间）就强杀
+    same=1
+    if [[ -n "$lstart_rec" ]]; then
+      [[ "$(ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//')" == "$lstart_rec" ]] || same=0
+    else
+      verify_pid "$pid" || same=0
+    fi
+    if [[ $same -eq 1 ]]; then
+      echo "force kill -9 (TERM 30s 未退出)"; kill -9 "$pid" 2>/dev/null || true
+    else
+      echo "[STOP] PID $pid 已不是同一个进程，跳过 kill -9"
+    fi
+  fi
+
+  for k in $kids; do
+    kill -9 "$k" 2>/dev/null || true
+  done
+  [[ -n "$kids" ]] && echo "    已收尾子进程: $kids"
+
   echo "[OK] stopped"
   echo "    verify NPU memory is released: npu-smi info"
-  rm -f "$PID_FILE" "$LOG_PTR"
+  rm -f "$f" "$LOG_PTR"
+  return 0
 }
 
 status() {

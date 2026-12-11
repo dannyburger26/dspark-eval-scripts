@@ -92,12 +92,17 @@ online_start() {
     NUM_SPEC="$NUM_SPEC" SPEC_MODE=linear MAX_MODEL_LEN="$MAX_MODEL_LEN" MAX_NUM_SEQS="$MAX_NUM_SEQS" \
     TREE_SPEC="$TREE_SPEC" ENABLE_PROFILER="$ENABLE_PROFILER" ENABLE_PREFIX_CACHING="$ENABLE_PREFIX_CACHING" \
     DETERMINISM="$DETERMINISM" \
+    PID_FILE="${RUN_DIR}/.vllm-${PORT:-8010}.pid" LOG_PTR="${RUN_DIR}/.vllm-${PORT:-8010}.logpath" \
     bash "$START_SH" start
 }
 
 online_stop() {
+  local draft="${1:-}"
   echo "==== $(date '+%F %T') 停止服务 ===="
-  bash "$START_SH" stop || true
+  # 带上主模型/草稿路径：stop 里的 npu-smi 兜底要靠它们判断「哪个进程是我们的」
+  MODEL_PATH="$MODEL_PATH" DRAFT_PATH="$draft" \
+    PID_FILE="${RUN_DIR}/.vllm-${PORT:-8010}.pid" LOG_PTR="${RUN_DIR}/.vllm-${PORT:-8010}.logpath" \
+    bash "$START_SH" stop || true
   sleep "${STOP_WAIT:-15}"
   # 只检查、不强杀：这台机器上可能有别的容器/任务也在跑 vllm，按名字 pkill 会误杀别人的服务。
   local left
@@ -275,10 +280,10 @@ online_run_tasks() {
       if [[ "$PER_TASK_RESTART" == "1" ]]; then
         online_start "$draft"; online_warmup
         online_eval "$draft_tag" "$ds" "$limit" "$think" "$rpt" "$ds_dir"
-        online_stop
+        online_stop "$draft"
       else
         if [[ "$draft" != "$cur_draft" ]]; then
-          [[ -n "$cur_draft" ]] && online_stop
+          [[ -n "$cur_draft" ]] && online_stop "$cur_draft"
           online_start "$draft"; online_warmup
           cur_draft="$draft"
         fi
@@ -288,7 +293,7 @@ online_run_tasks() {
   done
 
   [[ $kept -gt 0 ]] || { echo "[ERR] 过滤条件没匹配到任何任务（ONLY_DATASETS=${ONLY_DATASETS:-} ONLY_THINK=${ONLY_THINK:-} ONLY_DRAFTS=${ONLY_DRAFTS:-}）" >&2; exit 1; }
-  [[ "$PER_TASK_RESTART" != "1" && -n "$cur_draft" ]] && online_stop
+  [[ "$PER_TASK_RESTART" != "1" && -n "$cur_draft" ]] && online_stop "$cur_draft"
   online_summarize
   echo "==== ALL DONE ===="
 }
