@@ -111,6 +111,10 @@ if [[ "$ONLY" == "dspark" ]]; then
   echo "模式     : ONLY=dspark（不带 KV 传输）  NUM_SPEC=${NUM_SPEC:-7}  TREE_SPEC=${TREE_SPEC:-0}  MAX_NUM_SEQS=${MAX_NUM_SEQS:-1}"
   echo "主模型   : $MAIN_MODEL"
   echo "草稿     : $DRAFT_MODEL"
+  # 预检：主模型 / 草稿在 pod 里可见（通用预检查的是 MODEL_PATH，不是 dspark 的权重）
+  kexec "$DSPARK_MASTER" "test -d '$MAIN_MODEL' && test -d '$DRAFT_MODEL'" \
+    || { echo "[ERR] pod $DSPARK_MASTER 里看不到主模型或草稿（$MAIN_MODEL / $DRAFT_MODEL）"; exit 1; }
+  echo "[ok] pod 内可见主模型与草稿"
   mkdir -p "$DSPARK_SHARED_DIR" 2>/dev/null || true
   kexec "$DSPARK_MASTER" "rm -f '$DSPARK_SHARED_DIR'/master*.ip '$DSPARK_SHARED_DIR'/*rank.lock_r* 2>/dev/null || true"
   ok=1

@@ -52,7 +52,7 @@ LAUNCH_PY="${LAUNCH_PY_DIR}/launch_online_dp.py"
 [[ -f "${LAUNCH_PY_DIR}/run_dp_template.sh" ]] || { echo "[ERR] 找不到 ${LAUNCH_PY_DIR}/run_dp_template.sh"; exit 1; }
 
 echo "[dspark/$ROLE] RANK=$RANK local_ip=$local_ip nic=$nic_name master_ip=$master_ip kv_port=$KV_PORT engine_id=$ENGINE_ID"
-echo "[dspark/$ROLE] model=${MODEL_PATH:-（未设置，用 launch_online_dp.py 默认）} num_spec=${NUM_SPEC:-（未设置）}"
+echo "[dspark/$ROLE] main_model=${MAIN_MODEL:-（未设置）} draft_model=${DRAFT_MODEL:-（未设置）} num_spec=${NUM_SPEC:-（未设置）}"
 
 dp_rank_start=$((RANK * dp_size_local))
 # launch_online_dp.py 用 ./run_dp_template.sh 相对路径 → 必须 cd 到 vendor 目录；
