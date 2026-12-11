@@ -43,5 +43,5 @@ bash scripts/exp/online_mlperf100_2drafts_c16.sh bg
 - 兜底清理**默认只报告**：`stop` 会列出疑似残留（端口 + 主模型都匹配）；
   确认候选都是自己的之后，才用 `SWEEP_LEFTOVER=kill bash scripts/start_treedspark.sh stop` 真杀。
 - `online_stop()` 只检查并警告，**不会**自动强杀。
-- 兜底清理可以用 `npu-smi info` 列出的 PID，但**只杀能归属到自己服务**的（cmdline 带本次主模型/草稿路径，或其祖先是带这些路径的 `vllm serve`）；
-  别人的进程只打印、不动。确实要全杀（独占机器）才用 `KILL_NPU_ALL=1`。
+- 兜底清理用 `npu-smi info` 列出的 PID，**按 PID 精确杀**（不按进程名，所以不会误伤同名进程）：`stop` 默认把列出的都清掉
+  （先 TERM，5s 后 -9；PID 1 和调用方自己的祖先进程除外）；共享机器上想更保守用 `KILL_NPU_ONLY_OURS=1`（只清能归属到本次服务的）。

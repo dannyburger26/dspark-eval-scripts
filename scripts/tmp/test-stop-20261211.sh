@@ -34,7 +34,7 @@ PATH="$R/bin:$PATH" bash -c '
   npu_pids'
 
 echo
-echo "=== stop（MODEL_PATH=/fake/model/A → 只应杀 P1/P3，P2 保留并被报告）==="
+echo "=== stop 默认（按 PID 全清：3 个都应结束）==="
 PATH="$R/bin:$PATH" WORK_ROOT="$R/work" MODEL_PATH=/fake/model/A DRAFT_PATH=/fake/draft PORT=8010 \
   bash "$REPO/scripts/start_treedspark.sh" stop 2>&1 | head -14
 sleep 1
@@ -45,6 +45,26 @@ for p in "$P1" "$P2" "$P3"; do
   if kill -0 "$p" 2>/dev/null; then echo "$p 存活"; else echo "$p 已结束"; fi
 done
 kill -9 "$P1" "$P2" "$P3" 2>/dev/null
+
+echo
+echo "=== KILL_NPU_ONLY_OURS=1（只杀能归属的：P2 应存活）==="
+exec -a "VLLMWorker_TP --model /fake/model/A" sleep 60 & Q1=$!
+exec -a "VLLMWorker_TP --model /other/model/B" sleep 60 & Q2=$!
+sleep 1
+cat > "$R/bin/npu-smi" <<EOS2
+#!/usr/bin/env bash
+cat <<'OUT2'
+| NPU       | PID    | Process name    | Command                                              |
+| 0         | $Q1    | VLLMWorker_TP   | ours                                                 |
+| 1         | $Q2    | VLLMWorker_TP   | someone else                                        |
+OUT2
+EOS2
+chmod +x "$R/bin/npu-smi"
+PATH="$R/bin:$PATH" WORK_ROOT="$R/work" MODEL_PATH=/fake/model/A DRAFT_PATH=/fake/draft PORT=8010 KILL_NPU_ONLY_OURS=1 \
+  bash "$REPO/scripts/start_treedspark.sh" stop 2>&1 | head -10
+sleep 1
+for q in "$Q1" "$Q2"; do if kill -0 "$q" 2>/dev/null; then echo "$q 存活"; else echo "$q 已结束"; fi; done
+kill -9 "$Q1" "$Q2" 2>/dev/null
 
 echo
 echo "=== 启动时间校验：PID 被复用时应拒绝 ==="

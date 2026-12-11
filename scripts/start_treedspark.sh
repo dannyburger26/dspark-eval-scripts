@@ -231,31 +231,51 @@ is_ours_pid() {
   return 1
 }
 
-# 用 npu-smi 找出仍占着 NPU 的进程，按 PID 清理「我们的」那些；别人的只报告。
-# KILL_NPU_ALL=1 时连别人的一起杀（只在独占机器上用）。
+# 自己或自己的祖先（绝不因为出现在 npu-smi 里就把调用方/run 脚本杀掉）
+is_self_or_ancestor() {
+  local target="$1" p="$$" ppid i
+  for i in $(seq 1 20); do
+    [[ "$p" == "$target" ]] && return 0
+    ppid="$(ps -p "$p" -o ppid= 2>/dev/null | tr -d ' ' || true)"
+    [[ -n "$ppid" && "$ppid" != "0" ]] || break
+    p="$ppid"
+  done
+  return 1
+}
+
+# 用 npu-smi 找出仍占着 NPU 的进程，**按 PID** 清理（不按进程名，所以不会误伤同名进程）。
+#   默认：npu-smi 列出的全部清掉（先 TERM，5s 后还活着再 -9）；
+#   KILL_NPU_ONLY_OURS=1：只清能归属到自己服务的（cmdline 带主模型/草稿路径，或祖先是带这些路径的 vllm serve）。
+# 清理前会把每个 PID 的 cmdline 打出来，方便事后核对。
 stop_by_npu_smi() {
   command -v npu-smi >/dev/null 2>&1 || return 0
-  local pids ours="" others="" p
+  local pids ours="" others="" p targets
   pids="$(npu_pids)"
   if [[ -z "$pids" ]]; then echo "[STOP] npu-smi：没有进程占用 NPU"; return 0; fi
   for p in $pids; do
+    [[ "$p" == "1" ]] && continue
+    is_self_or_ancestor "$p" && continue
     if is_ours_pid "$p"; then ours="$ours $p"; else others="$others $p"; fi
   done
-  if [[ -n "$others" ]]; then
-    echo "[STOP] npu-smi 上这些进程不是我们的（不动）："
-    for p in $others; do
-      echo "         $(ps -p "$p" -o pid=,ppid=,etime=,args= 2>/dev/null | cut -c1-140)"
-    done
+
+  if [[ "${KILL_NPU_ONLY_OURS:-0}" == "1" ]]; then
+    targets="$ours"
+    if [[ -n "$others" ]]; then
+      echo "[STOP] KILL_NPU_ONLY_OURS=1 → 这些不能归属到本次服务，跳过："
+      for p in $others; do echo "         $(ps -p "$p" -o pid=,ppid=,etime=,args= 2>/dev/null | cut -c1-140)"; done
+    fi
+  else
+    targets="$ours $others"
   fi
-  if [[ "${KILL_NPU_ALL:-0}" == "1" && -n "$others" ]]; then
-    echo "[STOP] KILL_NPU_ALL=1 → 连同上面这些一起杀"
-    ours="$ours $others"
-  fi
-  if [[ -z "$ours" ]]; then echo "[STOP] npu-smi：没有属于我们的残留进程"; return 0; fi
-  echo "[STOP] npu-smi：清理我们的残留进程：$ours"
-  for p in $ours; do kill "$p" 2>/dev/null || true; done
+
+  if [[ -z "${targets// /}" ]]; then echo "[STOP] npu-smi：没有需要清理的进程"; return 0; fi
+  echo "[STOP] npu-smi：按 PID 清理：$targets"
+  for p in $targets; do
+    echo "         $(ps -p "$p" -o pid=,ppid=,etime=,args= 2>/dev/null | cut -c1-140)"
+    kill "$p" 2>/dev/null || true
+  done
   sleep 5
-  for p in $ours; do kill -9 "$p" 2>/dev/null || true; done
+  for p in $targets; do kill -9 "$p" 2>/dev/null || true; done
 }
 
 # Read the real log path for this run (fall back to the current timestamp name).
