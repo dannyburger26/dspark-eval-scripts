@@ -38,3 +38,5 @@ scripts/indexshare/vendor/*/master*.ip
 scripts/indexshare/vendor/*/*.lock*
 scripts/indexshare/vendor/proxy/proxy.log
 scripts/indexshare/vendor/**/*.log
+# indexshare 引擎的 profiler 输出目录（模板里是相对路径 ./vllm_profile）
+scripts/indexshare/vendor/*/vllm_profile/
