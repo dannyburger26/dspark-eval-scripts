@@ -14,7 +14,7 @@
 #   CONCURRENT          默认 16（客户口径）；我们串行权威口径用 1
 #   TEMPERATURE         默认 0.8（客户口径）；我们权威口径用 0
 #   TIMEOUT             默认 600
-#   PAYLOAD_MAX_TOKENS  默认 2048（对齐我们评测的 MAX_TOKENS）；客户全量回放用 65536
+#   PAYLOAD_MAX_TOKENS  默认 2048（对齐我们评测的 MAX_TOKENS）；客户全量回放用 65536；0 = 不设置 max_tokens
 #   LIMIT               只回放前 N 条（默认 0=全部）；排查长 prompt 崩溃时先设小值
 #   ONLY                en | zh | both | ta（默认 both）
 #   TA_SRC              ONLY=ta 时的客户流量文件（llm_io 或 {"prompt"/"turns"} 均可）
@@ -97,8 +97,13 @@ for i, r in enumerate(rows):
         text = r["prompt"] if isinstance(r["prompt"], str) else json.dumps(r["prompt"], ensure_ascii=False)
     else:
         text = json.dumps(r, ensure_ascii=False)
-    payload = {"model": "chat-pro", "max_tokens": max_tokens,
+    payload = {"model": "chat-pro",
                "messages": [{"role": "user", "content": text}]}
+    # PAYLOAD_MAX_TOKENS=0 → 不设置 max_tokens（保留源数据里自带的值，没有就不传）
+    if max_tokens > 0:
+        payload["max_tokens"] = max_tokens
+    elif r.get("max_tokens"):
+        payload["max_tokens"] = r["max_tokens"]
     out.append({
         "user_id": f"u{i}", "session_id": f"s{i}", "message_id": f"m{i}",
         "level": "INFO", "msg": "llm_io", "event_type": "llm_io", "direction": "input",
@@ -106,7 +111,7 @@ for i, r in enumerate(rows):
         "payload": json.dumps(payload, ensure_ascii=False),
     })
 open(dst, "w", encoding="utf-8").write("\n".join(json.dumps(o, ensure_ascii=False) for o in out) + "\n")
-print(dst, len(out), "条（log-entry 格式，payload.max_tokens=%d）" % max_tokens)
+print(dst, len(out), "条（log-entry 格式，payload.max_tokens=%s）" % (max_tokens if max_tokens > 0 else "未设置"))
 PY
 }
 
