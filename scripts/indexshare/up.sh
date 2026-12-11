@@ -29,26 +29,32 @@ for p in "$P_MASTER" "$P_SLAVE" "$D_MASTER" "$D_SLAVE"; do
 done
 echo "[ok] 4 个 pod 都在 Running"
 
-# 2) pod 内可见性：工程目录 / 仓库 pod_env / 权重
-for p in "$P_MASTER" "$D_MASTER"; do
-  kexec "$p" "test -f '$INDEXSHARE_DIR/pnode/start.sh' || test -f '$INDEXSHARE_DIR/dnode/start.sh'" \
-    || { echo "[ERR] pod $p 里看不到 $INDEXSHARE_DIR/{pnode,dnode}/start.sh（pod 是否挂载了 /hpfs/yfb？）"; exit 1; }
-  kexec "$p" "test -f '$POD_ENV'" \
-    || { echo "[ERR] pod $p 里看不到 $POD_ENV（仓库要在 pod 可见的路径下）"; exit 1; }
+# 2) pod 内可见性：vendor 脚本 / launch_online_dp.py / proxy 实现 / pod_env / 权重
+for p in "$P_MASTER" "$P_SLAVE" "$D_MASTER" "$D_SLAVE"; do
+  kexec "$p" "test -f '$POD_ENV' && test -f '$P_START' && test -f '$D_START' && test -f '$PROXY_SH'" \
+    || { echo "[ERR] pod $p 里看不到仓库脚本（$POD_ENV / $P_START / $D_START / $PROXY_SH）——pod 是否挂载了 /hpfs/yfb？"; exit 1; }
+  kexec "$p" "test -f '$P_LAUNCH_PY_DIR/launch_online_dp.py' && test -f '$D_LAUNCH_PY_DIR/launch_online_dp.py' && test -f '$PROXY_PY'" \
+    || { echo "[ERR] pod $p 里看不到工程文件（$P_LAUNCH_PY_DIR/launch_online_dp.py、$D_LAUNCH_PY_DIR/launch_online_dp.py、$PROXY_PY）——INDEXSHARE_DIR 是否正确？"; exit 1; }
   kexec "$p" "test -d '$MODEL_PATH'" \
     || { echo "[ERR] pod $p 里看不到权重 $MODEL_PATH"; exit 1; }
 done
-echo "[ok] pod 内可见 工程目录 / pod_env / 权重"
+echo "[ok] pod 内可见 vendor 脚本 / launch_online_dp.py / proxy 实现 / 权重"
 
 # 3) 起引擎（先 P 后 D）；已在跑就跳过
 start_engine() {  # start_engine <role> <node_type> <port> <engine_id> <pod>
   local role="$1" node_type="$2" port="$3" eid="$4" pod="$5"
+  local start_sh shared launch_dir
+  if [[ "$node_type" == "pnode" ]]; then
+    start_sh="$P_START"; shared="$P_SHARED_DIR"; launch_dir="$P_LAUNCH_PY_DIR"
+  else
+    start_sh="$D_START"; shared="$D_SHARED_DIR"; launch_dir="$D_LAUNCH_PY_DIR"
+  fi
   if [[ -n "$(engine_ports "$pod" | tr -d '[:space:]')" ]]; then
     echo "[skip] $pod 上已有 vllm serve 在监听"
     return 0
   fi
-  echo "[engine] $node_type/$role  pod=$pod  port=$port  engine_id=$eid"
-  kexec "$pod" "source '$POD_ENV' && bash '$INDEXSHARE_DIR/$node_type/start.sh' $role $port $eid" \
+  echo "[engine] $node_type/$role  pod=$pod  port=$port  engine_id=$eid  start=$start_sh"
+  kexec "$pod" "source '$POD_ENV' && INDEXSHARE_DIR='$INDEXSHARE_DIR' SHARED_DIR='$shared' LAUNCH_PY_DIR='$launch_dir' bash '$start_sh' $role $port $eid" \
     || { echo "[ERR] 启动失败: $pod"; return 1; }
 }
 
@@ -79,7 +85,7 @@ done
 echo "prefiller-hosts: ${P_IPS[*]}  ports: ${P_PORTS[*]}"
 echo "decoder-hosts  : ${D_IPS[*]}  ports: ${D_PORTS[*]}"
 
-kexec "$P_MASTER" "bash '$INDEXSHARE_DIR/proxy/master_pnode_proxy.sh' $SVC_IP $PROXY_PORT '${P_IPS[*]}' '${P_PORTS[*]}' '${D_IPS[*]}' '${D_PORTS[*]}'" \
+kexec "$P_MASTER" "INDEXSHARE_DIR='$INDEXSHARE_DIR' PROXY_PY='$PROXY_PY' PROXY_LOG_DIR='$PROXY_LOG_DIR' bash '$PROXY_SH' $SVC_IP $PROXY_PORT '${P_IPS[*]}' '${P_PORTS[*]}' '${D_IPS[*]}' '${D_PORTS[*]}'" \
   || { echo "[ERR] proxy 启动失败"; exit 1; }
 
 echo "==== 完成 ===="

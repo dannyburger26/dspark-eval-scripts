@@ -33,3 +33,21 @@ PROXY_PORT="${PROXY_PORT:-8000}"
 # mtp5 权重（MTP 五层参数共享 + Index Share，整包：主模型 + MTP）
 MODEL_PATH="${MODEL_PATH:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindexshare_1m_8_261204_5000_hf}"
 NUM_SPEC="${NUM_SPEC:-5}"          # mtp5 → 5；checkpoint 里 num_nextn_predict_layers=1，靠参数共享用 5 次
+
+# ---- vendored 脚本（仓库内，方案 A 适配版）----
+SELF_DIR_ENV="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VENDOR_DIR="${VENDOR_DIR:-$SELF_DIR_ENV/vendor}"
+P_START="${P_START:-$VENDOR_DIR/pnode/start.sh}"
+D_START="${D_START:-$VENDOR_DIR/dnode/start.sh}"
+PROXY_SH="${PROXY_SH:-$VENDOR_DIR/proxy/master_pnode_proxy.sh}"
+PROXY_STOP="${PROXY_STOP:-$VENDOR_DIR/proxy/stop.sh}"
+
+# master_ip 文件 / rank 锁等相对路径产物的落盘目录（同一引擎的两个 pod 必须都能看到）
+P_SHARED_DIR="${P_SHARED_DIR:-$VENDOR_DIR/pnode}"
+D_SHARED_DIR="${D_SHARED_DIR:-$VENDOR_DIR/dnode}"
+PROXY_LOG_DIR="${PROXY_LOG_DIR:-$VENDOR_DIR/proxy}"
+
+# launch_online_dp.py 与 proxy 实现仍引用工程目录（不复制进仓库）
+P_LAUNCH_PY_DIR="${P_LAUNCH_PY_DIR:-$INDEXSHARE_DIR/pnode}"
+D_LAUNCH_PY_DIR="${D_LAUNCH_PY_DIR:-$INDEXSHARE_DIR/dnode}"
+PROXY_PY="${PROXY_PY:-$INDEXSHARE_DIR/proxy/load_balance_proxy_server_example.py}"

@@ -32,3 +32,8 @@ datasets/
 *.jsonl
 # 客户回放压测（ta-test）的本地工作目录：转换后的流量、config、metrics、报告
 tatest/
+
+# indexshare 2P1D 运行产物（master ip / rank 锁 / proxy 日志）
+scripts/indexshare/vendor/*/master*.ip
+scripts/indexshare/vendor/*/*.lock*
+scripts/indexshare/vendor/proxy/proxy.log

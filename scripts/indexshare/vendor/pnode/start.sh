@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# P 引擎（kv_producer）启动 —— vendored 自 indexshare 工程，针对「方案 A：复用现有 4 个 pod」做了两点适配：
+#   1) RANK 显式按角色赋值（master=0 / slave=1）。原脚本用 acjob 注入的 $RANK 算 dp_rank_start，
+#      而方案 A 里 D 组用的是 worker-1/worker-2（RANK=2/3），不覆盖会让 DP rank 错位。
+#   2) launch_online_dp.py 从 LAUNCH_PY_DIR 取（默认 $INDEXSHARE_DIR/pnode），权重/投机参数由 pod_env.sh 的环境变量带入。
+#
+# 用法（up.sh 调用）：bash start.sh <master|slave> <kv_port> <engine_id>
+set -uo pipefail
+
+ROLE="${1:?role}"; KV_PORT="${2:?kv_port}"; ENGINE_ID="${3:?engine_id}"
+unset LOCAL_RANK
+if [[ "$ROLE" == "master" ]]; then export RANK=0; else export RANK=1; fi
+
+local_ip="$(hostname -i)"
+nic_name="$(ifconfig | grep -B 1 "$local_ip" | awk 'NR==1 {print substr($1, 1, length($1)-1)}')"
+
+# master_ip 文件必须放在两个 pod 都能看到的共享目录
+SHARED_DIR="${SHARED_DIR:-$(cd "$(dirname "$0")" && pwd)}"
+mkdir -p "$SHARED_DIR"
+master_ip_file="${SHARED_DIR}/master${ENGINE_ID}.ip"
+
+if [[ "$ROLE" == "master" ]]; then
+  master_ip="$local_ip"
+  echo "$local_ip" > "$master_ip_file"
+else
+  for _ in $(seq 1 600); do
+    if [[ -s "$master_ip_file" ]]; then master_ip="$(cat "$master_ip_file")"; break; fi
+    sleep 1
+  done
+  [[ -n "${master_ip:-}" ]] || { echo "[ERR] 等 master ip 超时: $master_ip_file"; exit 1; }
+fi
+
+# ---- TP/DP 并行策略：P 引擎 = 2 节点 32 卡，TP16 x DP2（每节点 1 个 DP rank）+ DCP16 + dsa_cp ----
+tp_size=16
+dp_size=2
+dp_size_local=1
+decode_tp_size=16
+decode_dp_size=2
+
+LAUNCH_PY_DIR="${LAUNCH_PY_DIR:-${INDEXSHARE_DIR:-/hpfs/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M}/pnode}"
+LAUNCH_PY="${LAUNCH_PY_DIR}/launch_online_dp.py"
+[[ -f "$LAUNCH_PY" ]] || { echo "[ERR] 找不到 $LAUNCH_PY（pod 内是否挂载了工程目录？）"; exit 1; }
+
+echo "[pnode/$ROLE] RANK=$RANK local_ip=$local_ip nic=$nic_name master_ip=$master_ip kv_port=$KV_PORT engine_id=$ENGINE_ID"
+echo "[pnode/$ROLE] model=${MODEL_PATH:-（未设置，用 launch_online_dp.py 默认）} num_spec=${NUM_SPEC:-（未设置）}"
+
+dp_rank_start=$((RANK * dp_size_local))
+# 与原脚本一致：先 cd 到共享目录，launch_online_dp.py 的相对路径产物（rank 锁等）落在那里
+cd "$SHARED_DIR" || exit 1
+exec python "$LAUNCH_PY" \
+  --tp-size "$tp_size" \
+  --dp-size "$dp_size" \
+  --dp-size-local "$dp_size_local" \
+  --dp-rank-start "$dp_rank_start" \
+  --dp-address "$master_ip" \
+  --dp-rpc-port 12321 \
+  --vllm-start-port 7100 \
+  --local-ip "$local_ip" \
+  --nic-name "$nic_name" \
+  --kv-port "$KV_PORT" \
+  --engine-id "$ENGINE_ID" \
+  --decode-tp-size "$decode_tp_size" \
+  --decode-dp-size "$decode_dp_size"
