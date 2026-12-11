@@ -75,7 +75,13 @@ export PYTHONHASHSEED=0
 export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-${INDEXSHARE_DIR}/mmc/config/mmc-local-0.conf}"
 export LD_LIBRARY_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/lib:/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:/usr/local/lib:$LD_LIBRARY_PATH
 
-export VLLM_USE_FASTOKENS=1
+# fastokens：原工程模板里是 =1，但有些镜像没装这个包（会 ImportError: The 'fastokens' package (>= 0.2.0) is required）。
+# 默认不启用；确认 pod 里装了再用 USE_FASTOKENS=1 打开。
+if [[ "${USE_FASTOKENS:-0}" == "1" ]]; then
+  export VLLM_USE_FASTOKENS=1
+else
+  unset VLLM_USE_FASTOKENS
+fi
 
 # P 引擎 (1M 混部 P 引擎同构): TP16 x DP2 x DCP16 + dsa_cp + FlashComm1; 1M KV = 63.31/16 ≈ 3.96GB/卡
 nohup vllm serve "$weights" \
