@@ -60,7 +60,12 @@ if [[ -z "$cg_sizes" ]]; then
   cg_sizes="[$((base)), $((base * 2))]"
 fi
 comp_args=()
-[[ "$cg_mode" != "none" ]] && comp_args+=(--compilation-config "{\"cudagraph_mode\": \"${cg_mode}\", \"cudagraph_capture_sizes\": ${cg_sizes}}")
+if [[ "$cg_mode" == "none" ]]; then
+  # 必须**显式**关掉：不传 --compilation-config 时 vllm 用默认配置，仍然会抓图并撞上同一个 shape 冲突
+  comp_args+=(--compilation-config '{"cudagraph_mode": "NONE"}')
+else
+  comp_args+=(--compilation-config "{\"cudagraph_mode\": \"${cg_mode}\", \"cudagraph_capture_sizes\": ${cg_sizes}}")
+fi
 
 # speculative-config：默认带 index_share_for_mtp_iteration；
 # 若这版 vllm 的 SpeculativeConfig 不认这个字段（会报 unexpected_keyword_argument），
