@@ -39,11 +39,11 @@ else
 fi
 
 # ---- TP/DP 并行策略：P 引擎 = 2 节点 32 卡，TP16 x DP2（每节点 1 个 DP rank）+ DCP16 + dsa_cp ----
-tp_size=16
-dp_size=2
-dp_size_local=1
-decode_tp_size=16
-decode_dp_size=2
+tp_size="${TP_SIZE:-16}"
+dp_size="${DP_SIZE:-2}"            # 0 = 单节点，不传 --data-parallel-*
+dp_size_local="${DP_SIZE_LOCAL:-1}"
+decode_tp_size="${TP_SIZE:-16}"
+decode_dp_size="${DP_SIZE:-2}"
 
 # launch_online_dp.py 与 run_dp_template.sh 用仓库里参数化的版本（cd 到 vendor 目录后按 ./ 相对路径调用）
 LAUNCH_PY_DIR="${LAUNCH_PY_DIR:-$(cd "$(dirname "$0")" && pwd)}"
