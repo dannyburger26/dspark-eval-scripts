@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# 用**客户的 test.py 回放方式**压一个**已经在跑**的服务（pod 里的 mtp5 / dspark 都行），不起服务、不停服务。
+#
+# 与 scripts/exp/tatest_285b_enzh.sh 的区别：那个脚本自己起 vllm；这个只回放 + 前后抓 /metrics 算 AL。
+#
+# 用法（单行）：
+#   bash scripts/exp/tatest_pod_replay.sh                      # 默认回放 en + zh
+#   ONLY=ta TA_SRC=/hpfs/huawei/lzx/TA-dataset/100/xxx.txt bash scripts/exp/tatest_pod_replay.sh
+#   SERVICE_URL=http://10.126.16.208:7100 CONCURRENT=1 TEMPERATURE=0 bash scripts/exp/tatest_pod_replay.sh
+#
+# 可调环境变量：
+#   SERVICE_URL         默认 http://10.126.16.229:7100（另一个 DP rank 是 http://10.126.16.208:7100）
+#   MODEL               默认 TeleChat3-285B（= served-model-name）
+#   CONCURRENT          默认 16（客户口径）；我们串行权威口径用 1
+#   TEMPERATURE         默认 0.8（客户口径）；我们权威口径用 0
+#   TIMEOUT             默认 600
+#   PAYLOAD_MAX_TOKENS  默认 2048（对齐我们评测的 MAX_TOKENS）；客户全量回放用 65536
+#   ONLY                en | zh | both | ta（默认 both）
+#   TA_SRC              ONLY=ta 时的客户流量文件（llm_io 或 {"prompt"/"turns"} 均可）
+#   TATEST_DIR          工作目录，默认 /hpfs/yfb/dspark-eval-scripts/tatest
+#   TEST_PY_SRC         客户 test.py，默认 /hpfs/huawei/lzx/dspark-train/infer/eval-for-test/285b/dspark/ta-test/test.py
+#
+# AL = 1 + Δaccepted_tokens / Δdrafts（drafts = 投机**步数**），per-position = Δ…_per_pos[i] / Δdrafts。
+set -uo pipefail
+
+SERVICE_URL="${SERVICE_URL:-http://10.126.16.229:7100}"
+MODEL="${MODEL:-TeleChat3-285B}"
+CONCURRENT="${CONCURRENT:-16}"
+TEMPERATURE="${TEMPERATURE:-0.8}"
+TIMEOUT="${TIMEOUT:-600}"
+PAYLOAD_MAX_TOKENS="${PAYLOAD_MAX_TOKENS:-2048}"
+ONLY="${ONLY:-both}"
+TATEST_DIR="${TATEST_DIR:-/hpfs/yfb/dspark-eval-scripts/tatest}"
+TEST_PY_SRC="${TEST_PY_SRC:-/hpfs/huawei/lzx/dspark-train/infer/eval-for-test/285b/dspark/ta-test/test.py}"
+EN_SRC="${EN_SRC:-/hpfs/huawei/lpb/300b/1node/server/dataset/data_en_prompt.jsonl}"
+ZH_SRC="${ZH_SRC:-/hpfs/huawei/lpb/300b/1node/server/dataset/data_zh_prompt.jsonl}"
+TA_SRC="${TA_SRC:-}"
+
+mkdir -p "$TATEST_DIR" && cd "$TATEST_DIR" || { echo "[ERR] 进不去 $TATEST_DIR"; exit 1; }
+
+echo "服务       : $SERVICE_URL  model=$MODEL"
+echo "回放       : concurrent=$CONCURRENT temperature=$TEMPERATURE timeout=$TIMEOUT payload_max_tokens=$PAYLOAD_MAX_TOKENS  ONLY=$ONLY"
+echo "工作目录   : $TATEST_DIR"
+
+# ---- 0) 健康检查 ----
+if ! curl -sf --noproxy '*' "${SERVICE_URL}/v1/models" >/dev/null 2>&1; then
+  echo "[ERR] 服务不可达：${SERVICE_URL}/v1/models"; exit 1
+fi
+echo "[ok] 服务可达"
+
+# ---- 1) 准备 test.py 与回放流量 ----
+[[ -f test.py ]] || cp "$TEST_PY_SRC" ./test.py || { echo "[ERR] 拷不到 $TEST_PY_SRC"; exit 1; }
+
+# test.py 的 _load_log_payloads 要求每行是**日志条目**：顶层有 payload 字段（字符串化的 OpenAI chat request，
+# 含 messages），外加 user_id / session_id / message_id。裸 {"messages": ...} 会被跳过。
+conv() {  # conv <src> <dst>
+  if [[ -f "$2" ]] && head -1 "$2" | grep -q '"payload"'; then
+    echo "[skip] $2 已是 log-entry 格式"; return 0
+  fi
+  python3 - "$1" "$2" "$PAYLOAD_MAX_TOKENS" <<'PY'
+import json, sys
+src, dst, max_tokens = sys.argv[1], sys.argv[2], int(sys.argv[3])
+rows = [json.loads(l) for l in open(src, encoding="utf-8") if l.strip()]
+out = []
+for i, r in enumerate(rows):
+    if "payload" in r:                      # 已经是 log-entry
+        out.append(r); continue
+    if "messages" in r:
+        text = json.dumps(r["messages"], ensure_ascii=False)
+    elif "turns" in r:
+        text = r["turns"][0] if isinstance(r["turns"][0], str) else json.dumps(r["turns"][0], ensure_ascii=False)
+    elif "prompt" in r:
+        text = r["prompt"] if isinstance(r["prompt"], str) else json.dumps(r["prompt"], ensure_ascii=False)
+    else:
+        text = json.dumps(r, ensure_ascii=False)
+    payload = {"model": "chat-pro", "max_tokens": max_tokens,
+               "messages": [{"role": "user", "content": text}]}
+    out.append({
+        "user_id": f"u{i}", "session_id": f"s{i}", "message_id": f"m{i}",
+        "level": "INFO", "msg": "llm_io", "event_type": "llm_io", "direction": "input",
+        "model": "chat-pro", "stream": True, "payload_format": "openai_chat_request",
+        "payload": json.dumps(payload, ensure_ascii=False),
+    })
+open(dst, "w", encoding="utf-8").write("\n".join(json.dumps(o, ensure_ascii=False) for o in out) + "\n")
+print(dst, len(out), "条（log-entry 格式，payload.max_tokens=%d）" % max_tokens)
+PY
+}
+
+case "$ONLY" in
+  en|both) conv "$EN_SRC" replay_en.jsonl ;;
+  zh|both) conv "$ZH_SRC" replay_zh.jsonl ;;
+  ta)      [[ -n "$TA_SRC" ]] || { echo "[ERR] ONLY=ta 需要 TA_SRC=<客户流量文件>"; exit 1; }
+           conv "$TA_SRC" replay_ta.jsonl ;;
+esac
+
+# ---- 2) 写 config（不读客户的 config.json）----
+python3 - "$SERVICE_URL" "$MODEL" "$CONCURRENT" "$TIMEOUT" "$TEMPERATURE" "$ONLY" <<'PY'
+import json, sys, os
+url, model, conc, timeout, temp, only = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]), sys.argv[6]
+base = {"backend": "null", "url": url.rstrip("/") + "/v1/chat/completions",
+        "x_app_id": "null", "x_app_key": "null",
+        "model": model, "concurrent": conc, "timeout": timeout, "temperature": temp, "mode": "stream"}
+names = {"en": "replay_en.jsonl", "zh": "replay_zh.jsonl", "ta": "replay_ta.jsonl"}
+todo = ["en", "zh"] if only == "both" else [only]
+for n in todo:
+    f = names[n]
+    req = sum(1 for _ in open(f, encoding="utf-8") if _.strip())
+    json.dump(dict(base, requests=req, input_log_file=f), open(f"config_{n}.json", "w"), indent=4, ensure_ascii=False)
+    print(f"config_{n}.json 已生成（requests={req}）")
+PY
+[[ $? -eq 0 ]] || { echo "[ERR] 写 config 失败"; exit 1; }
+
+# ---- 3) 回放 + 算 AL ----
+run_one() {  # $1=en|zh|ta
+  local n="$1"
+  echo "==== 回放 $n（$(date '+%F %T')）===="
+  curl -s --noproxy '*' "${SERVICE_URL}/metrics" > "metrics_${n}_1.log"
+  python3 test.py --config "config_${n}.json" || echo "[warn] test.py 返回非 0（$n）"
+  curl -s --noproxy '*' "${SERVICE_URL}/metrics" > "metrics_${n}_2.log"
+  python3 - "metrics_${n}_1.log" "metrics_${n}_2.log" <<'PY'
+import re, sys
+def load(p):
+    d = {}
+    for l in open(p, errors="replace"):
+        if not l or l[0] == "#":
+            continue
+        m = re.match(r"^(\S+?)(\{[^}]*\})?\s+([0-9.eE+-]+)\s*$", l.strip())
+        if m:
+            d[m.group(1) + (m.group(2) or "")] = float(m.group(3))
+    return d
+a, b = load(sys.argv[1]), load(sys.argv[2])
+def delta(suffix):
+    return sum(v - a.get(k, 0.0) for k, v in b.items() if k.split("{")[0].endswith(suffix))
+acc, dr = delta("spec_decode_num_accepted_tokens_total"), delta("spec_decode_num_drafts_total")
+print(f"Δaccepted {acc:.0f}  Δdrafts {dr:.0f}  →  AL = {1 + acc / dr:.4f}" if dr else "没有 spec_decode 指标（AL 算不出来）")
+per = {}
+for k, v in b.items():
+    if "per_pos" in k:
+        m = re.search(r'position="(\d+)"', k)
+        if m:
+            per[int(m.group(1))] = per.get(int(m.group(1)), 0.0) + (v - a.get(k, 0.0))
+if per and dr:
+    print("per-position: " + "  ".join(f"{per[i] / dr:.4f}" for i in sorted(per)))
+PY
+}
+
+case "$ONLY" in
+  en|zh|ta) run_one "$ONLY" ;;
+  both)     run_one en; run_one zh ;;
+  *) echo "[ERR] ONLY 只能是 en / zh / both / ta"; exit 1 ;;
+esac
+
+echo "==== 完成：报告与 metrics 在 $TATEST_DIR ===="
+ls -1t "$TATEST_DIR"/teleagi_benchmark_report_*.md 2>/dev/null | head -3 || true
