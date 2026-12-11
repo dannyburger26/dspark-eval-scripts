@@ -13,14 +13,13 @@ sleep 1
 
 cat > "$R/bin/npu-smi" <<EOS
 #!/usr/bin/env bash
-cat <<'OUT'
-+---------------------------+---------------+----------------------------------------------------+
-| NPU       PID    Process name    Command                                                     |
-| 0         | $P1    | VLLMWorker_TP   | our worker                                             |
-| 1         | $P2    | VLLMWorker_TP   | someone else                                           |
-| 2         | $P3    | python3         | our engine                                             |
-+---------------------------+---------------+----------------------------------------------------+
-OUT
+# 贴近真实：只列还活着的 PID
+echo "+---------------------------+---------------+----------------------------------------------------+"
+echo "| NPU       PID    Process name    Command                                                     |"
+for pid in $P1 $P2 $P3; do
+  kill -0 "\$pid" 2>/dev/null && echo "| 0         | \$pid    | VLLMWorker_TP   | fake proc                                             |"
+done
+echo "+---------------------------+---------------+----------------------------------------------------+"
 EOS
 chmod +x "$R/bin/npu-smi"
 
@@ -53,11 +52,10 @@ exec -a "VLLMWorker_TP --model /other/model/B" sleep 60 & Q2=$!
 sleep 1
 cat > "$R/bin/npu-smi" <<EOS2
 #!/usr/bin/env bash
-cat <<'OUT2'
-| NPU       | PID    | Process name    | Command                                              |
-| 0         | $Q1    | VLLMWorker_TP   | ours                                                 |
-| 1         | $Q2    | VLLMWorker_TP   | someone else                                        |
-OUT2
+echo "| NPU       | PID    | Process name    | Command                                              |"
+for pid in $Q1 $Q2; do
+  kill -0 "\$pid" 2>/dev/null && echo "| 0         | \$pid    | VLLMWorker_TP   | fake proc                                            |"
+done
 EOS2
 chmod +x "$R/bin/npu-smi"
 PATH="$R/bin:$PATH" WORK_ROOT="$R/work" MODEL_PATH=/fake/model/A DRAFT_PATH=/fake/draft PORT=8010 KILL_NPU_ONLY_OURS=1 \

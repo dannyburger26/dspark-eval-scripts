@@ -244,38 +244,59 @@ is_self_or_ancestor() {
 }
 
 # 用 npu-smi 找出仍占着 NPU 的进程，**按 PID** 清理（不按进程名，所以不会误伤同名进程）。
-#   默认：npu-smi 列出的全部清掉（先 TERM，5s 后还活着再 -9）；
-#   KILL_NPU_ONLY_OURS=1：只清能归属到自己服务的（cmdline 带主模型/草稿路径，或祖先是带这些路径的 vllm serve）。
-# 清理前会把每个 PID 的 cmdline 打出来，方便事后核对。
+#   默认：npu-smi 列出的全部清掉；KILL_NPU_ONLY_OURS=1 时只清能归属到自己服务的。
+#   兜底：**循环多轮**（STOP_ROUNDS=5、STOP_ROUND_WAIT=3）：第 1 轮 TERM → 5s → -9，
+#   之后每轮重新扫 npu-smi，对还占着的直接 -9；全部清空就提前结束。
+#   轮数用完还在的会明确报出来（stat 含 D 的进程 kill -9 无效，只能等或重启节点）。
 stop_by_npu_smi() {
   command -v npu-smi >/dev/null 2>&1 || return 0
-  local pids ours="" others="" p targets
+  local rounds="${STOP_ROUNDS:-5}" wait_s="${STOP_ROUND_WAIT:-3}" r pids targets p left=""
+  for r in $(seq 1 "$rounds"); do
+    pids="$(npu_pids)"
+    targets=""
+    for p in $pids; do
+      [[ "$p" == "1" ]] && continue
+      ps -p "$p" >/dev/null 2>&1 || continue          # npu-smi 里还列着但进程已退出
+      is_self_or_ancestor "$p" && continue
+      if [[ "${KILL_NPU_ONLY_OURS:-0}" == "1" ]] && ! is_ours_pid "$p"; then
+        [[ "$r" == "1" ]] && echo "[STOP] 不能归属到本次服务，跳过：$(ps -p "$p" -o pid=,args= 2>/dev/null | cut -c1-120)"
+        continue
+      fi
+      targets="$targets $p"
+    done
+    if [[ -z "${targets// /}" ]]; then
+      echo "[STOP] npu-smi：第 ${r} 轮检查，已无残留进程"
+      return 0
+    fi
+    echo "[STOP] npu-smi：第 ${r}/${rounds} 轮，按 PID 清理：$targets"
+    for p in $targets; do
+      echo "         $(ps -p "$p" -o pid=,stat=,etime=,args= 2>/dev/null | cut -c1-140)"
+    done
+    if [[ "$r" == "1" ]]; then
+      for p in $targets; do kill "$p" 2>/dev/null || true; done
+      sleep 5
+    fi
+    for p in $targets; do kill -9 "$p" 2>/dev/null || true; done
+    sleep "$wait_s"
+  done
+
   pids="$(npu_pids)"
-  if [[ -z "$pids" ]]; then echo "[STOP] npu-smi：没有进程占用 NPU"; return 0; fi
   for p in $pids; do
     [[ "$p" == "1" ]] && continue
+    ps -p "$p" >/dev/null 2>&1 || continue
     is_self_or_ancestor "$p" && continue
-    if is_ours_pid "$p"; then ours="$ours $p"; else others="$others $p"; fi
+    left="$left $p"
   done
-
-  if [[ "${KILL_NPU_ONLY_OURS:-0}" == "1" ]]; then
-    targets="$ours"
-    if [[ -n "$others" ]]; then
-      echo "[STOP] KILL_NPU_ONLY_OURS=1 → 这些不能归属到本次服务，跳过："
-      for p in $others; do echo "         $(ps -p "$p" -o pid=,ppid=,etime=,args= 2>/dev/null | cut -c1-140)"; done
-    fi
-  else
-    targets="$ours $others"
+  if [[ -n "${left// /}" ]]; then
+    echo "[STOP] ⚠️ ${rounds} 轮后仍占着 NPU 的进程：$left"
+    for p in $left; do
+      echo "         $(ps -p "$p" -o pid=,stat=,etime=,args= 2>/dev/null | cut -c1-140)"
+    done
+    echo "         stat 含 D 的进程 kill -9 无效（不可中断 I/O），只能等它自己退出或重启节点。"
+    return 1
   fi
-
-  if [[ -z "${targets// /}" ]]; then echo "[STOP] npu-smi：没有需要清理的进程"; return 0; fi
-  echo "[STOP] npu-smi：按 PID 清理：$targets"
-  for p in $targets; do
-    echo "         $(ps -p "$p" -o pid=,ppid=,etime=,args= 2>/dev/null | cut -c1-140)"
-    kill "$p" 2>/dev/null || true
-  done
-  sleep 5
-  for p in $targets; do kill -9 "$p" 2>/dev/null || true; done
+  echo "[STOP] npu-smi：${rounds} 轮内已清空"
+  return 0
 }
 
 # Read the real log path for this run (fall back to the current timestamp name).
@@ -452,8 +473,9 @@ start() {
 
 stop() {
   stop_by_pidfile || true
-  stop_by_npu_smi
+  stop_by_npu_smi || echo "[STOP] ⚠️ npu-smi 兜底未清空，见上面的 PID 列表"
   sweep_leftover_vllm
+  return 0
 }
 
 # 按 PID 文件停：优先 run 专属路径，找不到再回退到全局 ${WORK_ROOT}/.vllm-${PORT}.pid
