@@ -8,7 +8,7 @@ source "$SELF_DIR/env.sh"
 source "$SELF_DIR/common.sh"
 
 echo "---- pods ----"
-kubectl get pod -n "$ACJOB_NS" -o wide 2>/dev/null | grep -E "^NAME|${POD_PREFIX}" || true
+kctl get pod -n "$ACJOB_NS" -o wide 2>/dev/null | grep -E "^NAME|${POD_PREFIX}" || true
 
 echo "---- 引擎端口 ----"
 for p in "$P_MASTER" "$P_SLAVE" "$D_MASTER" "$D_SLAVE"; do

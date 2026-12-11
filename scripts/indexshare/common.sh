@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
 # indexshare 2P1D 公共函数（up.sh / down.sh / status.sh 共用）。全部通过 kubectl exec 在 pod 内执行。
 
+# kubectl 包装：KUBECTL_SUDO=1 时用 sudo（root 的 kubeconfig）
+kctl() {
+  if [[ "${KUBECTL_SUDO:-0}" == "1" ]]; then sudo kubectl "$@"; else kubectl "$@"; fi
+}
+
 kexec() {  # kexec <pod> <在 pod 内执行的命令...>
   local pod="$1"; shift
-  kubectl exec "$pod" -n "$ACJOB_NS" -- bash -c "$*"
+  kctl exec "$pod" -n "$ACJOB_NS" -- bash -c "$*"
 }
 
 pod_ip() {
-  kubectl get pod "$1" -n "$ACJOB_NS" -o jsonpath='{.status.podIP}' 2>/dev/null
+  kctl get pod "$1" -n "$ACJOB_NS" -o jsonpath='{.status.podIP}' 2>/dev/null
 }
 
 pod_running() {
-  [[ "$(kubectl get pod "$1" -n "$ACJOB_NS" -o jsonpath='{.status.phase}' 2>/dev/null)" == "Running" ]]
+  [[ "$(kctl get pod "$1" -n "$ACJOB_NS" -o jsonpath='{.status.phase}' 2>/dev/null)" == "Running" ]]
 }
 
 # 该 pod 上 vllm serve 监听的端口（可能多行）

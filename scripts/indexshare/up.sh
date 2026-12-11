@@ -14,6 +14,7 @@ source "$SELF_DIR/common.sh"
 POD_ENV="$REPO_DIR/scripts/indexshare/pod_env.sh"
 
 command -v kubectl >/dev/null 2>&1 || { echo "[ERR] 缺少 kubectl"; exit 1; }
+echo "kubectl  : $(kctl config current-context 2>/dev/null || echo 未知)  (KUBECTL_SUDO=${KUBECTL_SUDO:-0})"
 
 echo "==== indexshare 2P1D 启动（方案 A：复用现有 pod）===="
 echo "工程目录 : $INDEXSHARE_DIR"

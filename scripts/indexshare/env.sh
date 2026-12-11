@@ -58,3 +58,7 @@ if [[ -f "$VENDOR_DIR/proxy/load_balance_proxy_server_example.py" ]]; then
 else
   PROXY_PY="${PROXY_PY:-$INDEXSHARE_DIR/proxy/load_balance_proxy_server_example.py}"
 fi
+
+# 有些机器上普通用户的 kubeconfig 指向另一个集群（看不到目标 namespace），需要用 root 的：
+#   KUBECTL_SUDO=1 bash scripts/indexshare/up.sh
+KUBECTL_SUDO="${KUBECTL_SUDO:-0}"
