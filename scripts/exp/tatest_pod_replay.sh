@@ -18,7 +18,9 @@
 #   LIMIT               只回放前 N 条（默认 0=全部）；排查长 prompt 崩溃时先设小值
 #   ONLY                en | zh | both | ta（默认 both）
 #   TA_SRC              ONLY=ta 时的客户流量文件（llm_io 或 {"prompt"/"turns"} 均可）
-#   TATEST_DIR          工作目录，默认 /hpfs/yfb/dspark-eval-scripts/tatest/<MMDD_HHMM>（每次回放独立，避免互相覆盖）
+#   TATEST_DIR          工作目录，默认 /hpfs/yfb/dspark-eval-scripts/tatest/<RUN_TAG>_<DATASET>_<MMDD_HHMM>
+#   RUN_TAG             标签，如 mtp5 / dspark_71w18w / dspark_xuxun（进目录名，区分服务）
+#   DATASET             79dw4_full | s9fkf_full | en | zh（自动选源文件；不设则用 ONLY + *_SRC）
 #   TEST_PY_SRC         客户 test.py，默认 /hpfs/huawei/lzx/dspark-train/infer/eval-for-test/285b/dspark/ta-test/test.py
 #
 # AL = 1 + Δaccepted_tokens / Δdrafts（drafts = 投机**步数**），per-position = Δ…_per_pos[i] / Δdrafts。
@@ -32,9 +34,25 @@ TIMEOUT="${TIMEOUT:-600}"
 PAYLOAD_MAX_TOKENS="${PAYLOAD_MAX_TOKENS:-2048}"
 LIMIT="${LIMIT:-0}"
 ONLY="${ONLY:-both}"
-# 默认每次回放一个独立子目录（带时间戳），避免 mtp5 / dspark 多轮回放的
-# replay_*.jsonl / config_*.json / metrics_*_{1,2}.log 互相覆盖。
-TATEST_DIR="${TATEST_DIR:-/hpfs/yfb/dspark-eval-scripts/tatest/$(date +%m%d_%H%M)}"
+# RUN_TAG / DATASET：让目录名带上「哪个服务 + 哪个数据集」，多任务并行也不混。
+RUN_TAG="${RUN_TAG:-}"
+DATASET="${DATASET:-}"
+TA_DIR="${TA_DIR:-/hpfs/huawei/lzx/TA-dataset/100}"
+
+if [[ -n "$DATASET" ]]; then
+  case "$DATASET" in
+    79dw4_full) ONLY=ta; TA_SRC="${TA_SRC:-$(ls "$TA_DIR"/*79dw4* 2>/dev/null | head -1)}" ;;
+    s9fkf_full) ONLY=ta; TA_SRC="${TA_SRC:-$(ls "$TA_DIR"/*s9fkf* 2>/dev/null | head -1)}" ;;
+    en)         ONLY=en ;;
+    zh)         ONLY=zh ;;
+    *) echo "[ERR] DATASET 只能是 79dw4_full / s9fkf_full / en / zh"; exit 1 ;;
+  esac
+  [[ "$ONLY" != "ta" || -n "$TA_SRC" ]] || { echo "[ERR] 在 $TA_DIR 里找不到 $DATASET 的流量文件（可用 TA_SRC 指定）"; exit 1; }
+fi
+
+# 默认每次回放一个独立子目录（带标签 + 时间戳），避免多任务/多轮的产物互相覆盖。
+_dir_tag="${RUN_TAG:+${RUN_TAG}_}${DATASET:+${DATASET}_}"
+TATEST_DIR="${TATEST_DIR:-/hpfs/yfb/dspark-eval-scripts/tatest/${_dir_tag}$(date +%m%d_%H%M)}"
 TEST_PY_SRC="${TEST_PY_SRC:-/hpfs/huawei/lzx/dspark-train/infer/eval-for-test/285b/dspark/ta-test/test.py}"
 EN_SRC="${EN_SRC:-/hpfs/huawei/lpb/300b/1node/server/dataset/data_en_prompt.jsonl}"
 ZH_SRC="${ZH_SRC:-/hpfs/huawei/lpb/300b/1node/server/dataset/data_zh_prompt.jsonl}"
