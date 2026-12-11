@@ -15,6 +15,7 @@
 #   TEMPERATURE         默认 0.8（客户口径）；我们权威口径用 0
 #   TIMEOUT             默认 600
 #   PAYLOAD_MAX_TOKENS  默认 2048（对齐我们评测的 MAX_TOKENS）；客户全量回放用 65536
+#   LIMIT               只回放前 N 条（默认 0=全部）；排查长 prompt 崩溃时先设小值
 #   ONLY                en | zh | both | ta（默认 both）
 #   TA_SRC              ONLY=ta 时的客户流量文件（llm_io 或 {"prompt"/"turns"} 均可）
 #   TATEST_DIR          工作目录，默认 /hpfs/yfb/dspark-eval-scripts/tatest
@@ -29,6 +30,7 @@ CONCURRENT="${CONCURRENT:-16}"
 TEMPERATURE="${TEMPERATURE:-0.8}"
 TIMEOUT="${TIMEOUT:-600}"
 PAYLOAD_MAX_TOKENS="${PAYLOAD_MAX_TOKENS:-2048}"
+LIMIT="${LIMIT:-0}"
 ONLY="${ONLY:-both}"
 TATEST_DIR="${TATEST_DIR:-/hpfs/yfb/dspark-eval-scripts/tatest}"
 TEST_PY_SRC="${TEST_PY_SRC:-/hpfs/huawei/lzx/dspark-train/infer/eval-for-test/285b/dspark/ta-test/test.py}"
@@ -39,7 +41,7 @@ TA_SRC="${TA_SRC:-}"
 mkdir -p "$TATEST_DIR" && cd "$TATEST_DIR" || { echo "[ERR] 进不去 $TATEST_DIR"; exit 1; }
 
 echo "服务       : $SERVICE_URL  model=$MODEL"
-echo "回放       : concurrent=$CONCURRENT temperature=$TEMPERATURE timeout=$TIMEOUT payload_max_tokens=$PAYLOAD_MAX_TOKENS  ONLY=$ONLY"
+echo "回放       : concurrent=$CONCURRENT temperature=$TEMPERATURE timeout=$TIMEOUT payload_max_tokens=$PAYLOAD_MAX_TOKENS limit=$LIMIT  ONLY=$ONLY"
 echo "工作目录   : $TATEST_DIR"
 
 # ---- 0) 健康检查 ----
@@ -57,10 +59,12 @@ conv() {  # conv <src> <dst>
   if [[ -f "$2" ]] && head -1 "$2" | grep -q '"payload"'; then
     echo "[skip] $2 已是 log-entry 格式"; return 0
   fi
-  python3 - "$1" "$2" "$PAYLOAD_MAX_TOKENS" <<'PY'
+  python3 - "$1" "$2" "$PAYLOAD_MAX_TOKENS" "$LIMIT" <<'PY'
 import json, sys
-src, dst, max_tokens = sys.argv[1], sys.argv[2], int(sys.argv[3])
+src, dst, max_tokens, limit = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 rows = [json.loads(l) for l in open(src, encoding="utf-8") if l.strip()]
+if limit > 0:
+    rows = rows[:limit]
 out = []
 for i, r in enumerate(rows):
     if "payload" in r:                      # 已经是 log-entry
