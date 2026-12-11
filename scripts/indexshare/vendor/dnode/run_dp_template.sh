@@ -27,6 +27,10 @@ parser_args=()
 [[ "$rp" != "none" ]] && parser_args+=(--reasoning-parser "$rp")
 [[ "$tp" != "none" ]] && parser_args+=(--enable-auto-tool-choice --tool-call-parser "$tp")
 
+# --async-scheduling：原模板默认开；ASYNC_SCHEDULING=0 可关掉（纯调度选项，不影响 PD 分离架构）
+async_args=()
+[[ "${ASYNC_SCHEDULING:-1}" != "0" ]] && async_args+=(--async-scheduling)
+
 # kv-transfer（Mooncake PD 分离）：KV_TRANSFER=none 时不传，引擎就是普通 vllm serve（不需要 D 侧 / MMC）。
 kv_args=()
 if [[ "${KV_TRANSFER:-on}" != "none" ]]; then
@@ -77,6 +81,7 @@ echo "local_ip is ${local_ip}" >> $log_file 2>&1
 echo "weights is ${weights}  num_spec=${num_spec}  index_share=${index_share}  served=${served_name}" >> $log_file 2>&1
 echo "speculative_config=${spec_cfg}  reasoning_parser=${rp}  tool_call_parser=${tp}" >> $log_file 2>&1
 echo "kv_transfer=${KV_TRANSFER:-on}" >> $log_file 2>&1
+echo "max_num_batched_tokens=${MAX_BATCHED_TOKENS:-1024}  async_scheduling=${ASYNC_SCHEDULING:-1}" >> $log_file 2>&1
 echo "cudagraph_mode=${cg_mode}  cudagraph_capture_sizes=${cg_sizes}" >> $log_file 2>&1
 echo "MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-<未设置>}  exists=$([[ -f "${MMC_LOCAL_CONFIG_PATH:-}" ]] && echo yes || echo no)" >> $log_file 2>&1
 ###################################
@@ -138,11 +143,11 @@ nohup vllm serve "$weights" \
  --profiler-config '{"profiler": "torch", "torch_profiler_dir": "./vllm_profile", "torch_profiler_with_stack": false}' \
  --served-model-name "$served_name" \
  --max-model-len 524288 \
- --max-num-batched-tokens 1024 \
+ --max-num-batched-tokens "${MAX_BATCHED_TOKENS:-1024}" \
  --max-num-seqs 32 \
  --trust-remote-code \
  --gpu-memory-utilization 0.85 \
- --async-scheduling \
+ "${async_args[@]+"${async_args[@]}"}" \
  --speculative-config "$spec_cfg" \
  "${comp_args[@]+"${comp_args[@]}"}" \
  --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true, "ascend_compilation_config": {"enable_npugraph_ex": true}}' \

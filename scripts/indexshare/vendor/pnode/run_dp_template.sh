@@ -61,6 +61,7 @@ echo "nic_name is ${nic_name}" >> $log_file 2>&1
 echo "weights is ${weights}  num_spec=${num_spec}  index_share=${index_share}  served=${served_name}" >> $log_file 2>&1
 echo "speculative_config=${spec_cfg}  reasoning_parser=${rp}  tool_call_parser=${tp}" >> $log_file 2>&1
 echo "kv_transfer=${KV_TRANSFER:-on}" >> $log_file 2>&1
+echo "max_num_batched_tokens=${MAX_BATCHED_TOKENS:-16384}  async_scheduling=${ASYNC_SCHEDULING:-1}" >> $log_file 2>&1
 echo "MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-<未设置>}  exists=$([[ -f "${MMC_LOCAL_CONFIG_PATH:-}" ]] && echo yes || echo no)" >> $log_file 2>&1
 ###################################
 
@@ -121,7 +122,7 @@ nohup vllm serve "$weights" \
  --seed 1024 \
  --served-model-name "$served_name" \
  --max-model-len 524288 \
- --max-num-batched-tokens 16384 \
+ --max-num-batched-tokens "${MAX_BATCHED_TOKENS:-16384}" \
  --max-num-seqs 32 \
  --trust-remote-code \
  --gpu-memory-utilization 0.85 \
