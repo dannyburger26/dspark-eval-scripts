@@ -110,33 +110,35 @@ print(dst, len(out), "条（log-entry 格式，payload.max_tokens=%d）" % max_t
 PY
 }
 
+# 文件名用数据集标签：DATASET=79dw4_full → replay_79dw4_full.jsonl / config_79dw4_full.json / metrics_79dw4_full_{1,2}.log
+LBL_EN="${DATASET:-en}"
+LBL_ZH="${DATASET:-zh}"
+LBL_TA="${DATASET:-ta}"
 case "$ONLY" in
-  en|both) conv "$EN_SRC" replay_en.jsonl ;;
-  zh|both) conv "$ZH_SRC" replay_zh.jsonl ;;
+  en|both) conv "$EN_SRC" "replay_${LBL_EN}.jsonl" ;;
+  zh|both) conv "$ZH_SRC" "replay_${LBL_ZH}.jsonl" ;;
   ta)      [[ -n "$TA_SRC" ]] || { echo "[ERR] ONLY=ta 需要 TA_SRC=<客户流量文件>"; exit 1; }
-           conv "$TA_SRC" replay_ta.jsonl ;;
+           conv "$TA_SRC" "replay_${LBL_TA}.jsonl" ;;
 esac
 
 # ---- 2) 写 config（不读客户的 config.json）----
-python3 - "$SERVICE_URL" "$MODEL" "$CONCURRENT" "$TIMEOUT" "$TEMPERATURE" "$ONLY" <<'PY'
-import json, sys, os
-url, model, conc, timeout, temp, only = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]), sys.argv[6]
+write_config() {  # write_config <label> <replay_file>
+  python3 - "$SERVICE_URL" "$MODEL" "$CONCURRENT" "$TIMEOUT" "$TEMPERATURE" "$1" "$2" <<'PY'
+import json, sys
+url, model, conc, timeout, temp, label, f = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]), sys.argv[6], sys.argv[7]
 base = {"backend": "null", "url": url.rstrip("/") + "/v1/chat/completions",
         "x_app_id": "null", "x_app_key": "null",
         "model": model, "concurrent": conc, "timeout": timeout, "temperature": temp, "mode": "stream"}
-names = {"en": "replay_en.jsonl", "zh": "replay_zh.jsonl", "ta": "replay_ta.jsonl"}
-todo = ["en", "zh"] if only == "both" else [only]
-for n in todo:
-    f = names[n]
-    req = sum(1 for _ in open(f, encoding="utf-8") if _.strip())
-    json.dump(dict(base, requests=req, input_log_file=f), open(f"config_{n}.json", "w"), indent=4, ensure_ascii=False)
-    print(f"config_{n}.json 已生成（requests={req}）")
+req = sum(1 for _ in open(f, encoding="utf-8") if _.strip())
+json.dump(dict(base, requests=req, input_log_file=f), open(f"config_{label}.json", "w"), indent=4, ensure_ascii=False)
+print(f"config_{label}.json 已生成（requests={req}，input_log_file={f}）")
 PY
-[[ $? -eq 0 ]] || { echo "[ERR] 写 config 失败"; exit 1; }
+}
 
 # ---- 3) 回放 + 算 AL ----
-run_one() {  # $1=en|zh|ta
-  local n="$1"
+run_one() {  # run_one <label> <replay_file>
+  local n="$1" f="$2"
+  write_config "$n" "$f" || { echo "[ERR] 写 config 失败（$n）"; return 1; }
   echo "==== 回放 $n（$(date '+%F %T')）===="
   curl -s --noproxy '*' "${SERVICE_URL}/metrics" > "metrics_${n}_1.log"
   python3 test.py --config "config_${n}.json" || echo "[warn] test.py 返回非 0（$n）"
@@ -169,8 +171,10 @@ PY
 }
 
 case "$ONLY" in
-  en|zh|ta) run_one "$ONLY" ;;
-  both)     run_one en; run_one zh ;;
+  en)   run_one "$LBL_EN" "replay_${LBL_EN}.jsonl" ;;
+  zh)   run_one "$LBL_ZH" "replay_${LBL_ZH}.jsonl" ;;
+  ta)   run_one "$LBL_TA" "replay_${LBL_TA}.jsonl" ;;
+  both) run_one "$LBL_EN" "replay_${LBL_EN}.jsonl"; run_one "$LBL_ZH" "replay_${LBL_ZH}.jsonl" ;;
   *) echo "[ERR] ONLY 只能是 en / zh / both / ta"; exit 1 ;;
 esac
 
