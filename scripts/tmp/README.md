@@ -21,6 +21,8 @@
 | `verify_al_repeat.sh` | 同一服务/实例内连跑 N 遍，看 AL 是否可复现 | `REPEAT=N` |
 | `offline-magetree-gsm8k-repro-20261204.sh` | 复现 MageTree(best_first, C=256) gsm8k 500 题 **AL=8.102**；beam 对照 8.170。口径来源 `notes/树投机后续优化计划.md`、`data-summary/magetree-experiment.md` | `bash ... bg`；`DRY_RUN=1` 只看口径；`METHOD=beam` / `CANDIDATE_SIZE=64` / `ENABLE_PREFIX_CACHING=0` 做对照。**默认 `DETERMINISM=legacy`**（历史基线是仅 `HCCL_DETERMINISTIC=strict`；`strict4` 下同配置是 8.291） |
 | `online_repro_35w_rollout_zh.sh` | 复现 run `0004` 的 35w_1205_rollout × agent_telechat_zh × think 开 **AL=4.0536 / pos 0.7739…0.2368**（每遍重启服务，`REPEAT=3`） | `DSH_ENV=env/server1.env D35W_ROLLOUT=... bash ... bg`；`REPEAT=1` 只跑一遍 |
+| `safetensors-compare-20261210.py` | 判断两个 safetensors 权重是不是同一份：先比 header（tensor 名/dtype/shape 清单、数据区字节数、`__metadata__`），`--data` 再比数据区 md5 | `python3 scripts/tmp/safetensors-compare-20261210.py [--data] <模型目录或 .safetensors> [...]` |
+| `test-stop-20261211.sh` | `start_treedspark.sh stop` 的回归测试：假 npu-smi + 假进程，验证「只杀能归属到自己服务的 PID」「PID 被复用时拒绝」「启动时间一致时正常停 + 收尾子进程」 | `bash scripts/tmp/test-stop-20261211.sh` |
 | `verify-llmio2prompt-20261209.py` | 校验 llmio2prompt 的产物：**独立重建**每条 prompt 与数据集逐条比对，并查条数、role 标记数、tools 是否泄漏 | `python3 scripts/tmp/verify-llmio2prompt-20261209.py <原始.txt> <数据集.jsonl> [--limit N] [--show K]`；全一致时 rc=0 |
 | `prompt-lang-stats-20261209.py` | 统计 `{"prompt": ...}` 数据集的语言分布：按「最后一条 `[user]` 消息」判中/英，并给整条 prompt 的中文字符占比 p50 | `python3 scripts/tmp/prompt-lang-stats-20261209.py <数据集.jsonl> [...]` |
 | `llmio2prompt-20261209.py` | 把 TeleAgent 的 `llm_io` 原始日志（JSONL）**全量**转成评测数据集 `{"prompt": ...}`：只拼 `payload.messages`，每条 `[role] content`、用 `\n\n` 连接，丢掉 `tools` 等其它字段 | `python3 scripts/tmp/llmio2prompt-20261209.py <输入.txt> <输出.jsonl> [--max-chars N] [--limit N]`；不筛选不去重，输出前先看打印的 max 字符数 |
