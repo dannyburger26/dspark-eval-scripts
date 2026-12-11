@@ -33,6 +33,8 @@ TOOL_PARSER_PLUGIN="${TOOL_PARSER_PLUGIN:-/hpfs/huawei/lvchao/weight/300B/telech
 REASONING_PARSER_PLUGIN="${REASONING_PARSER_PLUGIN:-/hpfs/huawei/lvchao/weight/300B/telechat_reasoning_parser.py}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"                  # 例如 "--enable-expert-parallel --async-scheduling"
 
+# 回放 payload 里的 max_tokens：默认 2048（对齐我们评测的 MAX_TOKENS）；客户全量回放用的是 65536
+PAYLOAD_MAX_TOKENS="${PAYLOAD_MAX_TOKENS:-2048}"
 CONCURRENT="${CONCURRENT:-16}"
 TEMPERATURE="${TEMPERATURE:-0.8}"
 TIMEOUT="${TIMEOUT:-1000}"
@@ -66,15 +68,36 @@ if [[ "${DRY_RUN:-0}" != "1" ]]; then
   [[ -f "$TATEST_DIR/test.py" ]] || cp "$TEST_PY_SRC" "$TATEST_DIR/test.py" || { echo "[ERR] 拷不到 $TEST_PY_SRC"; exit 1; }
 fi
 
+# test.py 的 _load_log_payloads 要求每行是**日志条目**：顶层有 payload 字段（字符串化的 OpenAI chat request，
+# 里面必须有 messages），并会读 user_id / session_id / message_id。裸的 {"messages": ...} 会被全部跳过。
 conv() {  # $1=源 $2=目标
-  [[ -f "$2" ]] && { echo "[skip] $2 已存在"; return 0; }
-  python3 -c '
-import json,sys
-rows=[json.loads(l) for l in open(sys.argv[1],encoding="utf-8") if l.strip()]
-out=[{"messages":[{"role":"user","content":(r["prompt"] if isinstance(r.get("prompt"),str) else (r["turns"][0] if isinstance(r.get("turns"),list) and r["turns"] else json.dumps(r,ensure_ascii=False)))}]} for r in rows]
-open(sys.argv[2],"w",encoding="utf-8").write("\n".join(json.dumps(o,ensure_ascii=False) for o in out)+"\n")
-print(sys.argv[2], len(out), "条")
-' "$1" "$2" || { echo "[ERR] 转换失败: $1"; exit 1; }
+  if [[ -f "$2" ]] && head -1 "$2" | grep -q '"payload"'; then
+    echo "[skip] $2 已存在且格式正确"; return 0
+  fi
+  python3 - "$1" "$2" "$PAYLOAD_MAX_TOKENS" <<'INNER_PY' || { echo "[ERR] 转换失败: $1"; exit 1; }
+import json, sys
+src, dst, max_tokens = sys.argv[1], sys.argv[2], int(sys.argv[3])
+rows = [json.loads(l) for l in open(src, encoding="utf-8") if l.strip()]
+out = []
+for i, r in enumerate(rows):
+    if isinstance(r.get("prompt"), str):
+        text = r["prompt"]
+    elif isinstance(r.get("turns"), list) and r["turns"]:
+        text = r["turns"][0] if isinstance(r["turns"][0], str) else json.dumps(r["turns"][0], ensure_ascii=False)
+    else:
+        text = json.dumps(r, ensure_ascii=False)
+    payload = {"model": "chat-pro", "max_tokens": max_tokens,
+               "messages": [{"role": "user", "content": text}]}
+    out.append({
+        "level": "INFO", "msg": "llm_io", "event_type": "llm_io", "direction": "input",
+        "model": "chat-pro", "stream": True, "payload_format": "openai_chat_request",
+        "payload": json.dumps(payload, ensure_ascii=False),
+        "session_id": "s%d" % i, "user_id": "u%d" % i, "message_id": "m%d" % i,
+        "request_id": "r%d" % i, "trace_id": "t%d" % i,
+    })
+open(dst, "w", encoding="utf-8").write("\n".join(json.dumps(o, ensure_ascii=False) for o in out) + "\n")
+print(dst, len(out), "条（log-entry 格式，payload.max_tokens=%d）" % max_tokens)
+INNER_PY
 }
 conv "$EN_SRC" replay_en.jsonl
 conv "$ZH_SRC" replay_zh.jsonl
