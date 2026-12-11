@@ -18,7 +18,7 @@
 #   LIMIT               只回放前 N 条（默认 0=全部）；排查长 prompt 崩溃时先设小值
 #   ONLY                en | zh | both | ta（默认 both）
 #   TA_SRC              ONLY=ta 时的客户流量文件（llm_io 或 {"prompt"/"turns"} 均可）
-#   TATEST_DIR          工作目录，默认 /hpfs/yfb/dspark-eval-scripts/tatest
+#   TATEST_DIR          工作目录，默认 /hpfs/yfb/dspark-eval-scripts/tatest/<MMDD_HHMM>（每次回放独立，避免互相覆盖）
 #   TEST_PY_SRC         客户 test.py，默认 /hpfs/huawei/lzx/dspark-train/infer/eval-for-test/285b/dspark/ta-test/test.py
 #
 # AL = 1 + Δaccepted_tokens / Δdrafts（drafts = 投机**步数**），per-position = Δ…_per_pos[i] / Δdrafts。
@@ -32,7 +32,9 @@ TIMEOUT="${TIMEOUT:-600}"
 PAYLOAD_MAX_TOKENS="${PAYLOAD_MAX_TOKENS:-2048}"
 LIMIT="${LIMIT:-0}"
 ONLY="${ONLY:-both}"
-TATEST_DIR="${TATEST_DIR:-/hpfs/yfb/dspark-eval-scripts/tatest}"
+# 默认每次回放一个独立子目录（带时间戳），避免 mtp5 / dspark 多轮回放的
+# replay_*.jsonl / config_*.json / metrics_*_{1,2}.log 互相覆盖。
+TATEST_DIR="${TATEST_DIR:-/hpfs/yfb/dspark-eval-scripts/tatest/$(date +%m%d_%H%M)}"
 TEST_PY_SRC="${TEST_PY_SRC:-/hpfs/huawei/lzx/dspark-train/infer/eval-for-test/285b/dspark/ta-test/test.py}"
 EN_SRC="${EN_SRC:-/hpfs/huawei/lpb/300b/1node/server/dataset/data_en_prompt.jsonl}"
 ZH_SRC="${ZH_SRC:-/hpfs/huawei/lpb/300b/1node/server/dataset/data_zh_prompt.jsonl}"
