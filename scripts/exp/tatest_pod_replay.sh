@@ -27,6 +27,10 @@
 set -uo pipefail
 
 SERVICE_URL="${SERVICE_URL:-http://10.126.16.229:7100}"
+# PD 分离用：预检和抓 metrics 可以指向引擎（proxy 没有 /v1/models 和 /metrics）。
+# METRICS_URLS 逗号分隔多个引擎，抓取结果会合并进同一个 metrics 文件（各引擎 engine= 标签不同，不会重复）。
+PREFLIGHT_URL="${PREFLIGHT_URL:-$SERVICE_URL}"
+METRICS_URLS="${METRICS_URLS:-$SERVICE_URL}"
 MODEL="${MODEL:-TeleChat3-285B}"
 CONCURRENT="${CONCURRENT:-16}"
 TEMPERATURE="${TEMPERATURE:-0.8}"
@@ -61,12 +65,13 @@ TA_SRC="${TA_SRC:-}"
 mkdir -p "$TATEST_DIR" && cd "$TATEST_DIR" || { echo "[ERR] 进不去 $TATEST_DIR"; exit 1; }
 
 echo "服务       : $SERVICE_URL  model=$MODEL"
+echo "预检/metrics: preflight=$PREFLIGHT_URL  metrics=$METRICS_URLS"
 echo "回放       : concurrent=$CONCURRENT temperature=$TEMPERATURE timeout=$TIMEOUT payload_max_tokens=$PAYLOAD_MAX_TOKENS limit=$LIMIT  ONLY=$ONLY"
 echo "工作目录   : $TATEST_DIR"
 
 # ---- 0) 健康检查 ----
-if ! curl -sf --noproxy '*' "${SERVICE_URL}/v1/models" >/dev/null 2>&1; then
-  echo "[ERR] 服务不可达：${SERVICE_URL}/v1/models"; exit 1
+if ! curl -sf --noproxy '*' "${PREFLIGHT_URL}/v1/models" >/dev/null 2>&1; then
+  echo "[ERR] 服务不可达：${PREFLIGHT_URL}/v1/models"; exit 1
 fi
 echo "[ok] 服务可达"
 
@@ -136,13 +141,24 @@ PY
 }
 
 # ---- 3) 回放 + 算 AL ----
+# 抓 /metrics；METRICS_URLS 里多个引擎的结果合并到同一个文件
+fetch_metrics() {  # fetch_metrics <输出文件>
+  local out="$1" u
+  : > "$out"
+  IFS=',' read -ra _murls <<< "$METRICS_URLS"
+  for u in "${_murls[@]}"; do
+    [[ -n "$u" ]] || continue
+    curl -s --noproxy '*' "${u}/metrics" >> "$out"
+  done
+}
+
 run_one() {  # run_one <label> <replay_file>
   local n="$1" f="$2"
   write_config "$n" "$f" || { echo "[ERR] 写 config 失败（$n）"; return 1; }
   echo "==== 回放 $n（$(date '+%F %T')）===="
-  curl -s --noproxy '*' "${SERVICE_URL}/metrics" > "metrics_${n}_1.log"
+  fetch_metrics "metrics_${n}_1.log"
   python3 test.py --config "config_${n}.json" || echo "[warn] test.py 返回非 0（$n）"
-  curl -s --noproxy '*' "${SERVICE_URL}/metrics" > "metrics_${n}_2.log"
+  fetch_metrics "metrics_${n}_2.log"
   python3 - "metrics_${n}_1.log" "metrics_${n}_2.log" <<'PY'
 import re, sys
 def load(p):
