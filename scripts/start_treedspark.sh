@@ -50,10 +50,30 @@ fi
 # tree spec verify=1+16=17; linear verify=1+7=8
 # production-verified sizes: 7=draft depth, 8=1+7(anchor+draft), 17=1+16(verify),
 # then batch-expansion slots. Linear only needs [7, 8].
+# ⚠️ 捕获尺寸必须覆盖「实际会出现的每步 token 数」= max_num_seqs × verify。
+#    尺寸全部落在范围外时 vLLM 会把列表过滤空，并把 cudagraph_mode 降级成 NONE
+#    → 全程 eager（decode 慢 ~7 倍，29B 实测 23 vs 178 tok/s）。
+#    所以 NUM_SPEC≠7 时按 NUM_SPEC/BUDGET/MAX_NUM_SEQS 动态生成，不再硬编码 7 步。
 if [[ "$SPEC_MODE" == "linear" ]]; then
-  CUDAGRAPH_SIZES="[7, 8, 12, 13, 15, 16]"
+  VERIFY=$(( NUM_SPEC + 1 ))        # anchor + draft depth
 else
+  VERIFY=$(( BUDGET + 1 ))          # 1 + tree budget
+fi
+MAX_STEP=$(( MAX_NUM_SEQS * VERIFY ))
+if (( NUM_SPEC == 7 )) && [[ "$SPEC_MODE" == "linear" ]]; then
+  CUDAGRAPH_SIZES="[7, 8, 12, 13, 15, 16]"
+elif (( NUM_SPEC == 7 )); then
   CUDAGRAPH_SIZES="[7, 8, 11, 12, 13, 15, 16, 17, 19, 21, 23, 25, 27, 29, 31, 33, 66, 99, 132, 165, 198, 264, 396, 462, 528]"
+else
+  # 单请求每步 token 数 = 1..VERIFY（树被部分接受时宽度会变），满批再补一个 MAX_STEP
+  CUDAGRAPH_SIZES=""
+  for (( s = 1; s <= VERIFY; s++ )); do
+    CUDAGRAPH_SIZES="${CUDAGRAPH_SIZES}${CUDAGRAPH_SIZES:+, }${s}"
+  done
+  if (( MAX_STEP > VERIFY )); then
+    CUDAGRAPH_SIZES="${CUDAGRAPH_SIZES}, ${MAX_STEP}"
+  fi
+  CUDAGRAPH_SIZES="[${CUDAGRAPH_SIZES}]"
 fi
 CUDAGRAPH_MODE="FULL_DECODE_ONLY"
 
