@@ -259,7 +259,9 @@ online_run_tasks() {
       dd="${dd:-$DATASET_DIR}"
       printf '  task: tag=%-18s think=%-5s limit=%-5s ds=%s\n        draft=%s\n        ds_dir=%s\n' "$t" "$th" "$n" "$s" "$d" "$dd"
       [[ -f "${dd}/${s}.jsonl" ]] || echo "        [warn] 数据集文件不存在: ${dd}/${s}.jsonl"
-      [[ -d "$d" ]] || echo "        [warn] 草稿目录不存在: $d"
+      if [[ "${SPEC_METHOD:-dspark}" != "mtp" ]]; then
+        [[ -d "$d" ]] || echo "        [warn] 草稿目录不存在: $d"
+      fi
     done
     [[ $kept -gt 0 ]] || { echo "[ERR] 过滤条件没匹配到任何任务（ONLY_DATASETS=${ONLY_DATASETS:-} ONLY_THINK=${ONLY_THINK:-} ONLY_DRAFTS=${ONLY_DRAFTS:-}）" >&2; exit 1; }
     return 0

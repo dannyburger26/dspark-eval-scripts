@@ -17,7 +17,7 @@ core_bg online_285b_mlperf_mtp5 "$@"
 
 # ---- mtp5 口径 ----
 SPEC_METHOD="mtp"                         # 主模型内置 MTP，无独立草稿
-NUM_SPEC="${NUM_SPEC:-5}"                 # mtp5 = 5 层
+NUM_SPEC=5                                # mtp5 固定 5 层（不要用 server2.env 里的 7）
 INDEX_SHARE_FOR_MTP_ITERATION="${INDEX_SHARE_FOR_MTP_ITERATION:-true}"
 
 MLPERF_DIR="${MLPERF_DIR:-/path/to/datasets/mlperf_agentic_sample}"
