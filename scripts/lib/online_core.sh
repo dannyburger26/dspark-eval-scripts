@@ -89,7 +89,8 @@ online_start() {
   local devs="${DEVICES:-$(devices_for_tp)}"
   echo "==== $(date '+%F %T') 启动服务 TP=${TP} max_num_seqs=${MAX_NUM_SEQS} prefix_caching=${ENABLE_PREFIX_CACHING} draft=${draft} ===="
   DRAFT_PATH="$draft" TP="$TP" ASCEND_RT_VISIBLE_DEVICES="$devs" \
-    NUM_SPEC="$NUM_SPEC" SPEC_MODE=linear MAX_MODEL_LEN="$MAX_MODEL_LEN" MAX_NUM_SEQS="$MAX_NUM_SEQS" \
+    NUM_SPEC="$NUM_SPEC" SPEC_MODE=linear SPEC_METHOD="${SPEC_METHOD:-dspark}" INDEX_SHARE_FOR_MTP_ITERATION="${INDEX_SHARE_FOR_MTP_ITERATION:-true}" \
+    MAX_MODEL_LEN="$MAX_MODEL_LEN" MAX_NUM_SEQS="$MAX_NUM_SEQS" \
     TREE_SPEC="$TREE_SPEC" ENABLE_PROFILER="$ENABLE_PROFILER" ENABLE_PREFIX_CACHING="$ENABLE_PREFIX_CACHING" \
     DETERMINISM="$DETERMINISM" \
     PID_FILE="${RUN_DIR}/.vllm-${PORT:-8010}.pid" LOG_PTR="${RUN_DIR}/.vllm-${PORT:-8010}.logpath" \

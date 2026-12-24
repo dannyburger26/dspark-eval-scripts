@@ -30,6 +30,10 @@ GPU_MEM_UTIL=0.85
 SPEC_MODE="${SPEC_MODE:-tree}"  # tree = tree spec, linear = plain dspark chain
 TREE_SPEC="${TREE_SPEC:-1}"     # 1=支持树投机(服务器1)，0=无树(服务器2)；0 时不传 tree_spec_config
 NUM_SPEC="${NUM_SPEC:-7}"   # draft depth = draft 的 block_size（bs）。必须与草稿 config.json 的 block_size 一致（b7 草稿 = 7）
+# 投机方法：dspark（独立草稿，默认）/ mtp（主模型内置 MTP 层，无独立草稿）。
+# mtp 时用 --speculative-config method=mtp + index_share_for_mtp_iteration。
+SPEC_METHOD="${SPEC_METHOD:-dspark}"
+INDEX_SHARE_FOR_MTP_ITERATION="${INDEX_SHARE_FOR_MTP_ITERATION:-true}"
 BUDGET=16               # tree node budget (excluding root)
 TOPK=4                  # per-depth expansion width (scalar fallback)
 # branch_ks: per-depth expansion widths. Empty = use fixed TOPK.
@@ -331,7 +335,9 @@ preflight() {
   local err=0
 
   [[ -d "$MODEL_PATH" ]] || { echo "[ERR] model path not found: $MODEL_PATH"; err=1; }
-  [[ -d "$DRAFT_PATH" ]] || { echo "[ERR] draft path not found: $DRAFT_PATH"; err=1; }
+  if [[ "$SPEC_METHOD" != "mtp" ]]; then
+    [[ -d "$DRAFT_PATH" ]] || { echo "[ERR] draft path not found: $DRAFT_PATH"; err=1; }
+  fi
 
   if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q ":${PORT}\b"; then
     echo "[ERR] port ${PORT} already in use:"; ss -ltnp 2>/dev/null | grep ":${PORT}\b" || true; err=1
@@ -395,8 +401,17 @@ start() {
   mkdir -p "$LOG_DIR"
 
   local spec_cfg compile_cfg prof_cfg add_cfg
-  spec_cfg=$(printf '{"num_speculative_tokens": %d, "method": "dspark", "model": "%s"}' \
-             "$NUM_SPEC" "$DRAFT_PATH")
+  if [[ "$SPEC_METHOD" == "mtp" ]]; then
+    if [[ "$INDEX_SHARE_FOR_MTP_ITERATION" == "none" ]]; then
+      spec_cfg=$(printf '{"num_speculative_tokens": %d, "method": "mtp"}' "$NUM_SPEC")
+    else
+      spec_cfg=$(printf '{"num_speculative_tokens": %d, "method": "mtp", "index_share_for_mtp_iteration": %s}' \
+                 "$NUM_SPEC" "$INDEX_SHARE_FOR_MTP_ITERATION")
+    fi
+  else
+    spec_cfg=$(printf '{"num_speculative_tokens": %d, "method": "dspark", "model": "%s"}' \
+               "$NUM_SPEC" "$DRAFT_PATH")
+  fi
   compile_cfg=$(printf '{"cudagraph_capture_sizes": %s, "cudagraph_mode": "%s"}' \
                 "$CUDAGRAPH_SIZES" "$CUDAGRAPH_MODE")
   if [[ "$TREE_SPEC" == "1" ]]; then
