@@ -36,13 +36,13 @@ WARMUP_N="${WARMUP_N:-16}"
 DRAFT_TAG="${DRAFT_TAG:-mtp5}"
 
 online_run_tasks <<TASKS
-# 草稿标签|草稿路径(空=mtp 无草稿)|数据集|条数|think|数据集目录
-${DRAFT_TAG}||mlperf_0_32k_100|100|true|$MLPERF_DIR
-${DRAFT_TAG}||mlperf_32k_64k_100|100|true|$MLPERF_DIR
-${DRAFT_TAG}||mlperf_64k_128k_100|100|true|$MLPERF_DIR
-# ${DRAFT_TAG}||mlperf_128k_240k_100|100|true|$MLPERF_DIR   # 超 285B 上限，放不下
-${DRAFT_TAG}||mlperf_0_32k_100|100|false|$MLPERF_DIR
-${DRAFT_TAG}||mlperf_32k_64k_100|100|false|$MLPERF_DIR
-${DRAFT_TAG}||mlperf_64k_128k_100|100|false|$MLPERF_DIR
-# ${DRAFT_TAG}||mlperf_128k_240k_100|100|false|$MLPERF_DIR   # 放不下
+# 草稿标签|草稿路径(mtp 无草稿，放占位符避免空字符串触发跳过启动)|数据集|条数|think|数据集目录
+${DRAFT_TAG}|${DRAFT_TAG}|mlperf_0_32k_100|100|true|$MLPERF_DIR
+${DRAFT_TAG}|${DRAFT_TAG}|mlperf_32k_64k_100|100|true|$MLPERF_DIR
+${DRAFT_TAG}|${DRAFT_TAG}|mlperf_64k_128k_100|100|true|$MLPERF_DIR
+# ${DRAFT_TAG}|${DRAFT_TAG}|mlperf_128k_240k_100|100|true|$MLPERF_DIR   # 超 285B 上限，放不下
+${DRAFT_TAG}|${DRAFT_TAG}|mlperf_0_32k_100|100|false|$MLPERF_DIR
+${DRAFT_TAG}|${DRAFT_TAG}|mlperf_32k_64k_100|100|false|$MLPERF_DIR
+${DRAFT_TAG}|${DRAFT_TAG}|mlperf_64k_128k_100|100|false|$MLPERF_DIR
+# ${DRAFT_TAG}|${DRAFT_TAG}|mlperf_128k_240k_100|100|false|$MLPERF_DIR   # 放不下
 TASKS
