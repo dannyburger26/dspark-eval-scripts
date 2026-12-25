@@ -21,6 +21,8 @@ MAX_TOKENS="${MAX_TOKENS:-1024}"
 WEIGHTS=/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindex_kv_share_1m_8_261207_5000_hf
 DRAFT_PATH="${DRAFT_PATH:-/hpfs/huawei/xxd/train/weights/weights-285b-80k-gqa-swa-think-xuxun-1221/checkpoints/3}"
 PROXY=http://10.127.45.129:3128
+ASC_FORK=https://github.com/dannyburger26/vllm-ascend.git
+VLLM_FORK=https://github.com/dannyburger26/vllm.git
 KX() { sudo kubectl exec -n "$NS" "$POD" -- "$@"; }
 
 mkdir -p "$DIR"
@@ -151,10 +153,10 @@ for G in $RUN_GROUPS; do
   echo "==== 组 $G $(date '+%F %T') ===="
   stop_engine || exit 1
   case "$G" in
-    A) checkout 006059699 0d296ae037 "" "" ;;
-    B) checkout 006059699 0d296ae037 "" "" ;;
-    C) checkout sfa-dcp-only 0d296ae037 "https://github.com/dannyburger26/vllm-ascend.git sfa-dcp-only" "" ;;
-    D) checkout b2a9d314b c2674acb8b "https://github.com/dannyburger26/vllm-ascend.git dspark-merged-20261222" "https://github.com/dannyburger26/vllm.git dspark-merged-20261222" ;;
+    A) checkout 006059699 0d296ae037 "$ASC_FORK dspark-merged-20261222" "$VLLM_FORK dspark-merged-20261222" ;;
+    B) checkout 006059699 0d296ae037 "$ASC_FORK dspark-merged-20261222" "$VLLM_FORK dspark-merged-20261222" ;;
+    C) checkout 385732477 0d296ae037 "$ASC_FORK sfa-dcp-only" "$VLLM_FORK dspark-merged-20261222" ;;
+    D) checkout b2a9d314b c2674acb8b "$ASC_FORK dspark-merged-20261222" "$VLLM_FORK dspark-merged-20261222" ;;
   esac
   KX bash "$DIR/engine_start.sh" "$G"
   wait_ready "$G" || { echo "[skip] $G 引擎未起，跳过"; continue; }
