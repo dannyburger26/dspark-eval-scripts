@@ -145,8 +145,9 @@ wait_ready() { # wait_ready <G>
   echo "[ERR] [$G] 引擎 60 分钟未就绪"; return 1
 }
 
-GROUPS="${ONLY_GROUPS:-A B C D}"
-for G in $GROUPS; do
+# 注意：不能用 GROUPS 作变量名（bash 内建数组=用户 gid，root 下 $GROUPS=0，赋值被忽略）
+RUN_GROUPS="${ONLY_GROUPS:-A B C D}"
+for G in $RUN_GROUPS; do
   echo "==== 组 $G $(date '+%F %T') ===="
   stop_engine || exit 1
   case "$G" in
