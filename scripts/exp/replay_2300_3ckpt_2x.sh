@@ -28,6 +28,17 @@ else
 fi
 declare -A DRAFT=([128k2]="$D128K" [80k5]="$D80K5" [80k3]="$D80K3")
 
+# 草稿也可用环境变量 DRAFTS 覆盖/新增（空格分隔的 tag=path 对），例：
+#   DRAFTS="128k3=/hpfs/.../128k.../checkpoints/3 80k8=/hpfs/.../80k.../checkpoints/8" \
+#   ROUNDS="128k3 80k8" bash scripts/exp/replay_2300_3ckpt_2x.sh
+if [[ -n "${DRAFTS:-}" ]]; then
+  for _pair in $DRAFTS; do
+    _tag="${_pair%%=*}"; _path="${_pair#*=}"
+    [[ -n "$_tag" && "$_tag" != "$_path" ]] || { echo "[ERR] DRAFTS 项应为 tag=path，收到: $_pair"; exit 1; }
+    DRAFT["$_tag"]="$_path"
+  done
+fi
+
 get_ip() { sudo kubectl get pods -n "$NS" -o wide | grep -- "$1" | grep -m1 master | awk '{print $6}'; }
 
 stop_engine() {
@@ -78,7 +89,7 @@ if [[ "${DRY:-0}" == "1" ]]; then
   total=${#ROUNDS[@]}
   for tag in "${ROUNDS[@]}"; do
     n=$((n+1))
-    [[ -n "${DRAFT[$tag]:-}" ]] || { echo "[ERR] 未知 tag: $tag（可用: 128k2 80k5 80k3）"; exit 1; }
+    [[ -n "${DRAFT[$tag]:-}" ]] || { echo "[ERR] 未知 tag: $tag（可用: ${!DRAFT[*]}）"; exit 1; }
     echo "第 $n/$total 轮: $tag -> ${DRAFT[$tag]}"
   done
   exit 0
