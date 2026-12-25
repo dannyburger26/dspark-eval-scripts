@@ -19,7 +19,13 @@ D128K=/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/
 D80K5=/hpfs/huawei/xxd/train/weights/weights-285b-80k-gqa-swa-think-xuxun-1221/checkpoints/5
 D80K3=/hpfs/huawei/xxd/train/weights/weights-285b-80k-gqa-swa-think-xuxun-1221/checkpoints/3
 
-ROUNDS=(128k2 80k5 80k3 128k2 80k5 80k3)
+# 轮次可用环境变量覆盖（空格分隔的 tag），用于断点续跑：
+#   ROUNDS="80k5 80k3 128k2 80k5 80k3" bash scripts/exp/replay_2300_3ckpt_2x.sh
+if [[ -n "${ROUNDS:-}" ]]; then
+  read -ra ROUNDS <<< "$ROUNDS"
+else
+  ROUNDS=(128k2 80k5 80k3 128k2 80k5 80k3)
+fi
 declare -A DRAFT=([128k2]="$D128K" [80k5]="$D80K5" [80k3]="$D80K3")
 
 get_ip() { sudo kubectl get pods -n "$NS" -o wide | grep -- "$1" | grep -m1 master | awk '{print $6}'; }
@@ -69,14 +75,20 @@ replay() { # replay <tag>
 
 if [[ "${DRY:-0}" == "1" ]]; then
   n=0
-  for tag in "${ROUNDS[@]}"; do n=$((n+1)); echo "第 $n/6 轮: $tag -> ${DRAFT[$tag]}"; done
+  total=${#ROUNDS[@]}
+  for tag in "${ROUNDS[@]}"; do
+    n=$((n+1))
+    [[ -n "${DRAFT[$tag]:-}" ]] || { echo "[ERR] 未知 tag: $tag（可用: 128k2 80k5 80k3）"; exit 1; }
+    echo "第 $n/$total 轮: $tag -> ${DRAFT[$tag]}"
+  done
   exit 0
 fi
 
 n=0
+total=${#ROUNDS[@]}
 for tag in "${ROUNDS[@]}"; do
   n=$((n+1))
-  echo "==== 第 $n/6 轮: $tag ===="
+  echo "==== 第 $n/$total 轮: $tag ===="
   set_draft "${DRAFT[$tag]}"
   stop_engine
   start_engine
