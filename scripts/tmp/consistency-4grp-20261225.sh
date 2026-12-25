@@ -92,6 +92,9 @@ export VLLM_ASCEND_ENABLE_FLASHCOMM1=1 VLLM_ASCEND_ENABLE_MLAPO=1
 export CPU_AFFINITY_CONF=1 ASCEND_AGGREGATE_ENABLE=1 ASCEND_TRANSPORT_PRINT=1 ACL_OP_INIT_MODE=1
 export PYTHONHASHSEED=0
 export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libjemalloc.so.2:$LD_PRELOAD
+# 容器里 LOCAL_RANK 被全局污染成 '0,1,...,15'（vllm envs.py int() 解析失败会杀掉全部 WorkerProc，
+# 与 start_treedspark.sh 的 env -u 同一问题）；启动前必须清掉这组残留变量。
+unset LOCAL_RANK RANK WORLD_SIZE MASTER_ADDR MASTER_PORT 2>/dev/null || true
 SPEC='{"method":"dspark","num_speculative_tokens":7,"draft_decode_context_parallel_size":1,"model":"'$DRAFT'"}'
 case "$G" in
   A) SPEC_ARGS=() ;;
