@@ -59,7 +59,7 @@ mt = int(sys.argv[3])
 f = open(out, "w", encoding="utf-8")
 for i, p in enumerate(samples):
     q = dict(p)
-    q["model"] = "TeleChat3-285B"; q["temperature"] = 0; q["max_tokens"] = mt
+    q["model"] = "TeleChat3-285B"; q["temperature"] = 0; q["max_tokens"] = mt; q["seed"] = 1024
     q.pop("stream", None); q.pop("top_p", None); q.pop("top_k", None)
     try:
         req = urllib.request.Request("http://127.0.0.1:8010/v1/chat/completions",
@@ -92,6 +92,10 @@ export VLLM_ASCEND_ENABLE_FLASHCOMM1=1 VLLM_ASCEND_ENABLE_MLAPO=1
 export CPU_AFFINITY_CONF=1 ASCEND_AGGREGATE_ENABLE=1 ASCEND_TRANSPORT_PRINT=1 ACL_OP_INIT_MODE=1
 export PYTHONHASHSEED=0
 export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libjemalloc.so.2:$LD_PRELOAD
+# 确定性口径（对齐 vendor 模板 DETERMINISM=strict4 + 离线实验）：HCCL 通信确定性 + kernel 同步执行。
+# batch-invariant 由 vllm-ascend 自动启用；PYTHONHASHSEED/CPU_AFFINITY_CONF/--seed 1024 已设。
+export HCCL_DETERMINISTIC=strict
+export ASCEND_LAUNCH_BLOCKING=1
 # 容器里 LOCAL_RANK 被全局污染成 '0,1,...,15'（vllm envs.py int() 解析失败会杀掉全部 WorkerProc，
 # 与 start_treedspark.sh 的 env -u 同一问题）；启动前必须清掉这组残留变量。
 unset LOCAL_RANK RANK WORLD_SIZE MASTER_ADDR MASTER_PORT 2>/dev/null || true
