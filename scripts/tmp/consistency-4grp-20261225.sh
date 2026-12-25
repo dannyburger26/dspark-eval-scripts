@@ -60,7 +60,8 @@ f = open(out, "w", encoding="utf-8")
 for i, p in enumerate(samples):
     q = dict(p)
     q["model"] = "TeleChat3-285B"; q["temperature"] = 0; q["max_tokens"] = mt; q["seed"] = 1024
-    q.pop("stream", None); q.pop("top_p", None); q.pop("top_k", None)
+    q.pop("stream", None); q.pop("stream_options", None); q.pop("top_p", None); q.pop("top_k", None)
+    q.pop("max_completion_tokens", None)
     try:
         req = urllib.request.Request("http://127.0.0.1:8010/v1/chat/completions",
               data=json.dumps(q, ensure_ascii=False).encode(), headers={"Content-Type": "application/json"})
@@ -69,7 +70,11 @@ for i, p in enumerate(samples):
         rec = {"i": i, "finish": ch.get("finish_reason"), "message": ch.get("message"),
                "usage": r.get("usage", {}).get("completion_tokens")}
     except Exception as e:
-        rec = {"i": i, "finish": "ERROR", "message": f"ERROR: {type(e).__name__}: {e}", "usage": None}
+        detail = ""
+        if hasattr(e, "read"):
+            try: detail = e.read().decode(errors="replace")[:600]
+            except Exception: pass
+        rec = {"i": i, "finish": "ERROR", "message": f"ERROR: {type(e).__name__}: {e} :: {detail}", "usage": None}
     f.write(json.dumps(rec, ensure_ascii=False) + "\n"); f.flush()
     print(f"[gen] {i+1}/{len(samples)} finish={rec['finish']} tokens={rec['usage']}", flush=True)
 PY
