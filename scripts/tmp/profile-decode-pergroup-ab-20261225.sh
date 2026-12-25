@@ -127,6 +127,27 @@ if [[ ! -f "$W/vllm.sh" && "${DRY_RUN:-0}" != "1" ]]; then
   echo "[ERR] 实验副本 $W 没准备好"; exit 1
 fi
 
+# ---- pod 名改写 + 校验：W_SRC 里可能烙着别的 AscendJob 名（如 mtp-nocache）----
+# 实测坑（2026-12-25）：cmp-dspark 的 vllm.sh 指向 mtp-nocache pod，起引擎打到老集群上，
+# 老引擎占着 7100 → 新引擎 OSError: Address already in use。这里把副本内的旧 job 名统一
+# 改写到 POD_TAG，并硬校验副本不得再引用本集群之外的 tele-4nodes-1m-*-yfb-* pod。
+if [[ "$POD_TAG" != "mtp-nocache" && -f "$W/vllm.sh" && "${DRY_RUN:-0}" != "1" ]]; then
+  hits=$( (sudo grep -rl 'mtp-nocache' "$W" --include='*.sh' 2>/dev/null || true) )
+  if [[ -n "$hits" ]]; then
+    echo "$hits" | while IFS= read -r f; do
+      [[ -n "$f" ]] && sudo sed -i "s/mtp-nocache/$POD_TAG/g" "$f"
+    done
+    log "[ok] 副本内 pod 名已改写：mtp-nocache → $POD_TAG"
+  fi
+fi
+bad=$( (sudo grep -rho 'tele-4nodes-1m-[a-z]*-yfb-[a-z0-9]*' "$W" --include='*.sh' 2>/dev/null || true) \
+      | grep -v -- "-yfb-${POD_TAG}" | sort -u | head -3)
+if [[ -n "$bad" && "${DRY_RUN:-0}" != "1" ]]; then
+  echo "[ERR] 副本里还引用了本集群之外的 pod 名：$bad"
+  echo "      W_SRC($W_SRC) 可能不是 $POD_TAG 集群实际用的工程目录；用 W_SRC=<正确工程> 重跑"
+  exit 1
+fi
+
 # ---- 空闲检查：集群上还有请求在跑就不动它（FORCE=1 强制）----
 if [[ "${FORCE:-0}" != "1" ]]; then
   busy=0
