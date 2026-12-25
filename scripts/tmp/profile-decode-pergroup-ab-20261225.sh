@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# per-group KV 池 开/关 两腿 decode 算子采集（285B 2P1D mtp-nocache 集群）
+# per-group KV 池 开/关 两腿 decode 算子采集（285B 2P1D 集群）
 #
 # 目的：打字率下降根因排查（docs/output-consistency-4grp-20261225.md 状态板：待 profiling）。
 #   每腿 = 同一集群 + 同权重 + 同回放（79dw4 300 题，并发 100），只切两处：
@@ -15,8 +15,12 @@
 #   DRY_RUN=1 bash scripts/tmp/profile-decode-pergroup-ab-20261225.sh  # 只打印口径，不动集群
 #   LEGS="pgoff" bash scripts/tmp/profile-decode-pergroup-ab-20261225.sh bg   # 只跑一腿（补跑/续跑）
 #
+# pod 集（用户指定，2026-12-25 在跑的 4 台）：
+#   tele-4nodes-1m-{pnode,dnode}-yfb-pergroup-ttft-{master,worker}-0
+#   用 POD_TAG=xxx 可切到其它 AscendJob（如老的 mtp-nocache）。
+#
 # 安全约定（沿用 docs/285b-mtp-nocache-ops.md）：
-#   - 只在 mtp-nocache 自己的 4 个 pod 里按 pattern 杀进程（TERM，绝不全局 pkill）；
+#   - 只在本 AscendJob 自己的 4 个 pod 里按 pattern 杀进程（TERM，绝不全局 pkill）；
 #   - 每次停机后确认 活进程:0 / 7100:0 再重启；-9 会被 NPU driver 记仇，不用。
 set -euo pipefail
 
@@ -26,6 +30,7 @@ cd "$EVAL_ROOT"
 
 # ---------------- 口径 ----------------
 W="${W:-/hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M-cmp-dspark}"
+POD_TAG="${POD_TAG:-pergroup-ttft}"
 OUT="${OUT:-/hpfs/huawei/yfb/pergroup-prof-20261225}"
 LEGS="${LEGS:-pgoff pgon}"
 LIMIT="${LIMIT:-300}"                 # 回放条数（与 pergroup300 同口径）
@@ -46,12 +51,13 @@ VA_ON="${VA_ON:-b2a9d314b}"           # vllm-ascend dspark-merged-20261222
 VL_ON="${VL_ON:-c2674acb8b}"          # vllm dspark-merged-20261222
 
 NS=lql
-POD_PREFIX='-yfb-mtp-nocache-'
+POD_PREFIX="-yfb-${POD_TAG}-"
 GIT_PROXY='http://10.127.45.129:3128'
 
 log()  { echo "[$(date '+%F %T')] $*"; }
 pods() { sudo kubectl get pods -n "$NS" -o name | grep -- "$POD_PREFIX" | cut -d/ -f2; }
-dn_ips() { sudo kubectl get pod -n "$NS" -o wide | grep mtp-nocache | grep dnode | awk '{print $6}'; }
+all_ips() { sudo kubectl get pod -n "$NS" -o wide | grep -- "$POD_TAG" | awk '{print $6}'; }
+dn_ips() { sudo kubectl get pod -n "$NS" -o wide | grep -- "$POD_TAG" | grep dnode | awk '{print $6}'; }
 
 self_bg() {
   mkdir -p "$OUT"
@@ -65,8 +71,20 @@ self_bg() {
 }
 [[ "${1:-}" == "bg" ]] && self_bg
 
+# ---- 工程目录探测：默认 W 不对时，取 pnode 日志最新的 indexshare 工程 ----
+if [[ ! -f "$W/vllm.sh" ]]; then
+  W=$( (ls -t /hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M*/pnode/*.log 2>/dev/null || true) \
+       | head -1 | sed 's#/pnode/[^/]*$##')
+fi
+if [[ -z "$W" || ! -f "$W/vllm.sh" ]]; then
+  echo "[ERR] 找不到工程目录（要含 vllm.sh）。手动确认：ls -dlt /hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M* | head"
+  echo "      确认后：W=<目录> bash scripts/tmp/profile-decode-pergroup-ab-20261225.sh bg"
+  exit 1
+fi
+log "[ok] 工程目录 W=$W"
+
 echo "== 生效口径 =="
-for v in W OUT LEGS LIMIT CONCURRENT TEMPERATURE TIMEOUT_S PAYLOAD_MAX_TOKENS DATASET \
+for v in W POD_TAG OUT LEGS LIMIT CONCURRENT TEMPERATURE TIMEOUT_S PAYLOAD_MAX_TOKENS DATASET \
          PROFILE_AT PROFILE_WINDOW PROF_WAIT; do
   printf '  %-22s = %s\n' "$v" "${!v}"
 done
@@ -75,15 +93,31 @@ printf '  %-22s = pgoff: va=%s vl=%s | pgon: va=%s vl=%s\n' 代码 "$VA_OFF" "$V
 # ---- 前置检查：4 个 pod 都在 Running ----
 mapfile -t ALL_PODS < <(pods)
 if [[ ${#ALL_PODS[@]} -ne 4 ]]; then
-  echo "[ERR] mtp-nocache pods 只有 ${#ALL_PODS[@]} 个（应为 4），先按 docs/285b-mtp-nocache-ops.md 第 1 节重建容器"
+  echo "[ERR] ${POD_TAG} pods 只有 ${#ALL_PODS[@]} 个（应为 4），先按 docs/285b-mtp-nocache-ops.md 第 1 节重建容器"
   exit 1
 fi
-not_running=$(sudo kubectl get pods -n "$NS" | grep mtp-nocache | awk '$3 != "Running" {print $1}' | wc -l)
+not_running=$(sudo kubectl get pods -n "$NS" | grep -- "$POD_TAG" | awk '$3 != "Running" {print $1}' | wc -l)
 if [[ "$not_running" != "0" ]]; then
   echo "[ERR] 有 $not_running 个 pod 非 Running，先处理（kubectl describe 看原因）"
   exit 1
 fi
 log "[ok] 4 pods Running: ${ALL_PODS[*]}"
+
+# ---- 空闲检查：集群上还有请求在跑就不动它（FORCE=1 强制）----
+if [[ "${FORCE:-0}" != "1" ]]; then
+  busy=0
+  for ip in $(all_ips); do
+    n=$( ( (curl -s --noproxy '*' -m 3 "http://$ip:7100/metrics" 2>/dev/null || true) \
+         | grep -E '^vllm:num_requests_(running|waiting)' || true) \
+        | awk '{s+=$NF} END{print s+0}')
+    busy=$((busy + ${n:-0}))
+  done
+  if [[ "$busy" -gt 0 ]]; then
+    echo "[ERR] 这 4 台上还有 $busy 个在跑/排队请求（可能有别的实验正在用），确认无碍后用 FORCE=1 重试"
+    exit 1
+  fi
+  log "[ok] 集群空闲（running/waiting = 0）"
+fi
 
 # ---- 环境变量快照（只在两腿开始前做一次；pgon 腿用它恢复原状）----
 sudo mkdir -p "$OUT/envbak-orig"
@@ -134,7 +168,7 @@ eng_start() {
 eng_wait_ready() {
   for i in $(seq 1 40); do
     ok=0
-    for ip in $(sudo kubectl get pod -n "$NS" -o wide | grep mtp-nocache | awk '{print $6}'); do
+    for ip in $(sudo kubectl get pod -n "$NS" -o wide | grep -- "$POD_TAG" | awk '{print $6}'); do
       [ "$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://$ip:7100/v1/models" 2>/dev/null)" = "200" ] && ok=$((ok+1))
     done
     [ "$ok" = "4" ] && { log "[ok] 7100 就绪 4/4"; return 0; }
@@ -147,7 +181,7 @@ code_checkout() {  # code_checkout <va_sha> <vl_sha> <logfile>
   local va="$1" vl="$2" lf="$3"
   for p in master-0 worker-0; do
     for j in pnode dnode; do
-      pod="tele-4nodes-1m-${j}-yfb-mtp-nocache-${p}"
+      pod="tele-4nodes-1m-${j}-yfb-${POD_TAG}-${p}"
       echo "== $pod ==" >> "$lf"
       sudo kubectl exec -n "$NS" "$pod" -- bash -lc "export http_proxy=$GIT_PROXY https_proxy=$GIT_PROXY; cd /vllm-workspace/vllm-ascend && git fetch https://github.com/dannyburger26/vllm-ascend.git dspark-merged-20261222 >/dev/null 2>&1; git fetch https://github.com/dannyburger26/vllm-ascend.git sfa-dcp-only >/dev/null 2>&1; git checkout -f $va 2>&1 | tail -1; cd /vllm-workspace/vllm && git fetch https://github.com/dannyburger26/vllm.git dspark-merged-20261222 >/dev/null 2>&1; git checkout -f $vl 2>&1 | tail -1; printf 'ascend='; cd /vllm-workspace/vllm-ascend && git log --oneline -1; printf 'vllm='; cd /vllm-workspace/vllm && git log --oneline -1" >> "$lf" 2>&1
     done
@@ -271,7 +305,7 @@ leg_run() {  # leg_run <leg>
   sleep 5
 
   # 4) 回放 + 稳态窗口采集
-  m=$(sudo kubectl get pod -n "$NS" -o wide | grep mtp-nocache | grep pnode | grep master | awk '{print $6}')
+  m=$(sudo kubectl get pod -n "$NS" -o wide | grep -- "$POD_TAG" | grep pnode | grep master | awk '{print $6}')
   d1=$(dn_ips | head -1)
   log "P master=$m  D1=$d1（采集 D1 引擎）"
   replay_start "$leg" "$m"
