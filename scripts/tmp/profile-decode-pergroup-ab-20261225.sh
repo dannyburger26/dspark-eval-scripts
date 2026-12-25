@@ -14,10 +14,10 @@
 #         → ⑥ /stop_profile 收尾，前后 /metrics 快照 + 定时负载摘要一起收进 OUT/<腿>/。
 #   AL/步数核对：窗口 /metrics 的 Δdrafts 应≈PROFILE_STEPS；两腿 MD5_UNIQ 应完全一致（对齐校验）。
 #
-# 用法（服务器，cd /hpfs/huawei/yfb/dspark-eval-scripts 后单行粘贴）：
-#   bash scripts/tmp/profile-decode-pergroup-ab-20261225.sh bg        # 两腿全跑（pgoff → pgon，约 40~60min）
-#   DRY_RUN=1 bash scripts/tmp/profile-decode-pergroup-ab-20261225.sh  # 只打印口径，不动集群
-#   LEGS="pgoff" bash scripts/tmp/profile-decode-pergroup-ab-20261225.sh bg   # 只跑一腿（补跑/续跑）
+# 用法（服务器，cd /hpfs/huawei/yfb/dspark-eval-scripts 后单行粘贴；/hpfs 下目录均为 root 属主，写要 sudo）：
+#   sudo bash scripts/tmp/profile-decode-pergroup-ab-20261225.sh bg        # 两腿全跑（pgoff → pgon，约 40~60min）【推荐】
+#   DRY_RUN=1 bash scripts/tmp/profile-decode-pergroup-ab-20261225.sh  # 只打印口径，不动集群（只读，可不加 sudo）
+#   sudo LEGS="pgoff" bash scripts/tmp/profile-decode-pergroup-ab-20261225.sh bg   # 只跑一腿（补跑/续跑）
 #
 # pod 集（用户指定，2026-12-25 在跑的 4 台）：
 #   tele-4nodes-1m-{pnode,dnode}-yfb-pergroup-ttft-{master,worker}-0
@@ -66,7 +66,9 @@ all_ips() { sudo kubectl get pod -n "$NS" -o wide | grep -- "$POD_TAG" | awk '{p
 dn_ips() { sudo kubectl get pod -n "$NS" -o wide | grep -- "$POD_TAG" | grep dnode | awk '{print $6}'; }
 
 self_bg() {
-  mkdir -p "$OUT"
+  # OUT 在 /hpfs 下（root 属主）：先 sudo 建目录并放开权限，driver 日志才写得了（无论 sudo 还是裸跑都兼容）
+  sudo mkdir -p "$OUT"
+  sudo chmod 777 "$OUT"
   BG_LOG="$OUT/driver-$(date +%Y%m%d_%H%M%S).log"
   nohup bash "$0" > "$BG_LOG" 2>&1 &
   echo "后台运行: PID=$!"
@@ -392,7 +394,8 @@ PY
 }
 
 # ---------------- 主流程 ----------------
-mkdir -p "$OUT"
+sudo mkdir -p "$OUT"
+sudo chmod 777 "$OUT"
 for leg in $LEGS; do leg_run "$leg"; done
 
 log "======== 全部完成，产物在 $OUT =="
