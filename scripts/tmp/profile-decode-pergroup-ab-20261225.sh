@@ -5,6 +5,7 @@
 #   每腿 = 同一集群 + 同权重 + 同回放（79dw4 300 题，并发 100），只切两处：
 #     pgoff: vllm-ascend sfa-dcp-only(385732477) + vllm 0d296ae037，per-group 环境变量删光（SFA/DCP 融合保留）
 #     pgon : vllm-ascend dspark-merged(b2a9d314b)  + vllm c2674acb8b，per-group 环境变量 = 集群原状
+#   工程目录：复制原工程 W_SRC → 实验副本 W（原工程零接触；per-group 开关/日志/profiler 全在副本）。
 #   采集：回放进行到 PROFILE_AT 秒（decode 稳态）后，对 D1 引擎 POST /start_profile（profile_prefix=腿名），
 #         PROFILE_WINDOW 秒后 /stop_profile，等 torch_npu profiler 落 kernel_details.csv（rank0），
 #         连同 op_statistic / step_trace_time / 前后 /metrics 快照一起收进 /hpfs/huawei/yfb/pergroup-prof-20261225/<腿>/。
@@ -29,7 +30,8 @@ EVAL_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$EVAL_ROOT"
 
 # ---------------- 口径 ----------------
-W="${W:-/hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M-cmp-dspark}"
+W_SRC="${W_SRC:-/hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M-cmp-dspark}"  # 原工程（只读，绝不改）
+W="${W:-/hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M-pergroup-prof}"       # 实验副本
 POD_TAG="${POD_TAG:-pergroup-ttft}"
 OUT="${OUT:-/hpfs/huawei/yfb/pergroup-prof-20261225}"
 LEGS="${LEGS:-pgoff pgon}"
@@ -71,20 +73,8 @@ self_bg() {
 }
 [[ "${1:-}" == "bg" ]] && self_bg
 
-# ---- 工程目录探测：默认 W 不对时，取 pnode 日志最新的 indexshare 工程 ----
-if [[ ! -f "$W/vllm.sh" ]]; then
-  W=$( (ls -t /hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M*/pnode/*.log 2>/dev/null || true) \
-       | head -1 | sed 's#/pnode/[^/]*$##')
-fi
-if [[ -z "$W" || ! -f "$W/vllm.sh" ]]; then
-  echo "[ERR] 找不到工程目录（要含 vllm.sh）。手动确认：ls -dlt /hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M* | head"
-  echo "      确认后：W=<目录> bash scripts/tmp/profile-decode-pergroup-ab-20261225.sh bg"
-  exit 1
-fi
-log "[ok] 工程目录 W=$W"
-
 echo "== 生效口径 =="
-for v in W POD_TAG OUT LEGS LIMIT CONCURRENT TEMPERATURE TIMEOUT_S PAYLOAD_MAX_TOKENS DATASET \
+for v in W_SRC W POD_TAG OUT LEGS LIMIT CONCURRENT TEMPERATURE TIMEOUT_S PAYLOAD_MAX_TOKENS DATASET \
          PROFILE_AT PROFILE_WINDOW PROF_WAIT; do
   printf '  %-22s = %s\n' "$v" "${!v}"
 done
@@ -102,6 +92,31 @@ if [[ "$not_running" != "0" ]]; then
   exit 1
 fi
 log "[ok] 4 pods Running: ${ALL_PODS[*]}"
+
+# ---- 实验副本：复制原工程（原工程零接触）----
+if [[ -f "$W/vllm.sh" ]]; then
+  log "[ok] 实验副本已存在，复用：$W（要重建先删它）"
+elif [[ ! -f "$W_SRC/vllm.sh" ]]; then
+  echo "[ERR] 原工程不可用：$W_SRC（没有 vllm.sh）。确认后 W_SRC=<原工程> 重跑"
+  exit 1
+elif [[ "${DRY_RUN:-0}" == "1" ]]; then
+  echo "[dry-run] 正式跑时将复制：$W_SRC → $W（排除 vllm_profile，并把副本 *.sh 内指向原工程的绝对路径改写为副本路径）"
+else
+  log "复制原工程 → 实验副本：$W_SRC → $W"
+  if command -v rsync >/dev/null 2>&1; then
+    sudo rsync -a --exclude 'vllm_profile' "$W_SRC/" "$W/"
+  else
+    sudo cp -a "$W_SRC" "$W"
+    sudo rm -rf "$W/pnode/vllm_profile" "$W/dnode/vllm_profile"
+  fi
+  sudo grep -rl "$W_SRC" "$W" --include='*.sh' 2>/dev/null | while IFS= read -r f; do
+    [[ -n "$f" ]] && sudo sed -i "s#$W_SRC#$W#g" "$f"
+  done || true
+  log "[ok] 实验副本就绪：$W"
+fi
+if [[ ! -f "$W/vllm.sh" && "${DRY_RUN:-0}" != "1" ]]; then
+  echo "[ERR] 实验副本 $W 没准备好"; exit 1
+fi
 
 # ---- 空闲检查：集群上还有请求在跑就不动它（FORCE=1 强制）----
 if [[ "${FORCE:-0}" != "1" ]]; then
@@ -122,7 +137,7 @@ fi
 # ---- 环境变量快照（只在两腿开始前做一次；pgon 腿用它恢复原状）----
 sudo mkdir -p "$OUT/envbak-orig"
 grep -rl 'VLLM_PER_GROUP_KV_POOLS' "$W" --include='*.sh' 2>/dev/null | sudo tee "$OUT/envbak-orig/files.txt" >/dev/null || true
-if [[ ! -s "$OUT/envbak-orig/files.txt" && "${SKIP_ENVBAK_CHECK:-0}" != "1" ]]; then
+if [[ ! -s "$OUT/envbak-orig/files.txt" && "${SKIP_ENVBAK_CHECK:-0}" != "1" && -f "$W/vllm.sh" ]]; then
   echo "[ERR] 在 $W 的 *.sh 里没找到 VLLM_PER_GROUP_KV_POOLS——pergroup300 当时的 per-group 开关不在这里"
   echo "      先手动定位（例如 sudo grep -rn VLLM_PER_GROUP_KV_POOLS $W），确认后把文件补进 $OUT/envbak-orig/files.txt 再跑；"
   echo "      或确认集群当前本来就没有 per-group 时，用 SKIP_ENVBAK_CHECK=1 跳过（此时 pgoff/pgon 两腿只差代码版本）"
@@ -274,6 +289,7 @@ wait_replay_done() {  # wait_replay_done <leg>
 leg_run() {  # leg_run <leg>
   local leg="$1" lf="$OUT/$leg/leg.log"
   sudo mkdir -p "$OUT/$leg"
+  sudo touch "$OUT/$leg/leg_start.marker"
   log "======== 腿 $leg 开始 ========"
 
   # 1) 代码版本
@@ -287,6 +303,15 @@ leg_run() {  # leg_run <leg>
   eng_stop; eng_clean
   eng_start "$lf"
   eng_wait_ready
+
+  # 3.1) 引擎日志必须落在实验副本（防止 pod 挂载钉死原工程目录）
+  newest_log=$( (ls -t "$W"/pnode/*.log 2>/dev/null || true) | head -1)
+  if [[ -z "$newest_log" || ! "$newest_log" -nt "$OUT/$leg/leg_start.marker" ]]; then
+    echo "[ERR] 新引擎日志没落在 $W/pnode（最新：${newest_log:-无}）——启动可能仍写进了原工程（pod 挂载钉死）" | sudo tee -a "$lf" >/dev/null
+    echo "      处置：用实验副本重建 pod（ACJOB_WORKING_DIR_* 指向 $W/{pnode,dnode}）后再跑" | sudo tee -a "$lf" >/dev/null
+    exit 1
+  fi
+  log "[ok] 引擎日志落在实验副本：$newest_log"
 
   # 3.5) 配置生效性校验：pgoff 不能有 per-group 行、pgon 必须有——不匹配立即中止，不浪费 45 分钟回放
   sleep 10
