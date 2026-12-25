@@ -2,17 +2,20 @@
 # per-group KV 池 开/关 两腿 decode 算子采集（285B 2P1D 集群）
 #
 # 目的：打字率下降根因排查（docs/output-consistency-4grp-20261225.md 状态板：待 profiling）。
-#   每腿 = 同一集群 + 同权重 + 同回放（79dw4 300 题，并发 100），只切两处：
+#   每腿 = 同一集群 + 同权重 + **固定负载**（同一条 79dw4 prompt × PROFILE_REQS 份并发、temp=0、
+#   固定 max_tokens——两腿的 step 数/batch/输出内容逐字对齐），只切两处：
 #     pgoff: vllm-ascend sfa-dcp-only(385732477) + vllm 0d296ae037，per-group 环境变量删光（SFA/DCP 融合保留）
 #     pgon : vllm-ascend dspark-merged(b2a9d314b)  + vllm c2674acb8b，per-group 环境变量 = 集群原状
 #   工程目录：复制原工程 W_SRC → 实验副本 W（原工程零接触；per-group 开关/日志/profiler 全在副本）。
-#   采集：回放进行到 PROFILE_AT 秒（decode 稳态）后，对 D1 引擎 POST /start_profile（profile_prefix=腿名），
-#         PROFILE_WINDOW 秒后 /stop_profile，等 torch_npu profiler 落 kernel_details.csv（rank0），
-#         连同 op_statistic / step_trace_time / 前后 /metrics 快照一起收进 /hpfs/huawei/yfb/pergroup-prof-20261225/<腿>/。
-#   打字率/AL 用同一腿回放的报告对照（profiling 窗口只占全程 ~1%，两腿同口径可比）。
+#   采集：① 预热（另一条 prompt，小 max_tokens，跑完即止）→ ② 定时负载（index=0 × PROFILE_REQS 份，
+#         后台流式）→ ③ 等全部请求的首 token 到齐（= prefill 全部完成，进入纯 decode）
+#         → ④ 对 D1 引擎 POST /start_profile（profile_prefix=腿名, max_iterations=PROFILE_STEPS，
+#         到步数自动停）→ ⑤ 等 torch_npu profiler 落 kernel_details.csv（rank0）
+#         → ⑥ /stop_profile 收尾，前后 /metrics 快照 + 定时负载摘要一起收进 OUT/<腿>/。
+#   AL/步数核对：窗口 /metrics 的 Δdrafts 应≈PROFILE_STEPS；两腿 MD5_UNIQ 应完全一致（对齐校验）。
 #
 # 用法（服务器，cd /hpfs/huawei/yfb/dspark-eval-scripts 后单行粘贴）：
-#   bash scripts/tmp/profile-decode-pergroup-ab-20261225.sh bg        # 两腿全跑（pgoff → pgon，约 2.5~3h）
+#   bash scripts/tmp/profile-decode-pergroup-ab-20261225.sh bg        # 两腿全跑（pgoff → pgon，约 40~60min）
 #   DRY_RUN=1 bash scripts/tmp/profile-decode-pergroup-ab-20261225.sh  # 只打印口径，不动集群
 #   LEGS="pgoff" bash scripts/tmp/profile-decode-pergroup-ab-20261225.sh bg   # 只跑一腿（补跑/续跑）
 #
@@ -35,16 +38,17 @@ W="${W:-/hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M-pergroup-prof}"
 POD_TAG="${POD_TAG:-pergroup-ttft}"
 OUT="${OUT:-/hpfs/huawei/yfb/pergroup-prof-20261225}"
 LEGS="${LEGS:-pgoff pgon}"
-LIMIT="${LIMIT:-300}"                 # 回放条数（与 pergroup300 同口径）
-CONCURRENT="${CONCURRENT:-100}"
-TEMPERATURE="${TEMPERATURE:-0.8}"
-TIMEOUT_S="${TIMEOUT_S:-1000}"
-PAYLOAD_MAX_TOKENS="${PAYLOAD_MAX_TOKENS:-65536}"
-DATASET="${DATASET:-79dw4_full}"
-PROFILE_AT="${PROFILE_AT:-240}"       # 回放开始后多少秒开 profile（躲过 TTFT 波，落在 decode 稳态）
-PROFILE_WINDOW="${PROFILE_WINDOW:-40}" # 采集窗口秒数（参考 12-22 窗口 34.8s）
-PROF_WAIT="${PROF_WAIT:-900}"         # stop 后等 kernel_details.csv 落盘的上限
-REPLAY_WAIT_S="${REPLAY_WAIT_S:-14400}"
+PROFILE_REQS="${PROFILE_REQS:-16}"          # 同一 prompt 的并发份数（≈每引擎 decode batch 的一半）
+PROFILE_STEPS="${PROFILE_STEPS:-60}"        # 采集的引擎 step 数（max_iterations，到数自动停）
+PROFILE_MAX_TOKENS="${PROFILE_MAX_TOKENS:-512}"  # 每条 max_tokens（~120 步，窗口够深）
+PROFILE_INDEX="${PROFILE_INDEX:-0}"         # 定时负载取 79dw4 第几条（0 起，含 messages 的序）
+WARMUP_INDEX="${WARMUP_INDEX:-1}"           # 预热用另一条，避免污染定时负载的 prefix cache
+WARMUP_MAX_TOKENS="${WARMUP_MAX_TOKENS:-64}"
+PROFILE_DECODE_DELAY="${PROFILE_DECODE_DELAY:-3}"  # 首token到齐后再等几秒开profile
+FIRST_TOKEN_WAIT="${FIRST_TOKEN_WAIT:-900}"  # 等全部首 token 的上限（长 prompt prefill 慢）
+SEND_WAIT_S="${SEND_WAIT_S:-1800}"         # 等定时负载全部结束的上限
+PROF_WAIT="${PROF_WAIT:-900}"               # 等 kernel_details.csv 落盘的上限
+TA_SRC="${TA_SRC:-$(ls /hpfs/huawei/lzx/TA-dataset/100/*79dw4* 2>/dev/null | head -1)}"
 
 # 代码版本（两腿唯一差异之二）
 VA_OFF="${VA_OFF:-385732477}"         # vllm-ascend sfa-dcp-only
@@ -74,11 +78,14 @@ self_bg() {
 [[ "${1:-}" == "bg" ]] && self_bg
 
 echo "== 生效口径 =="
-for v in W_SRC W POD_TAG OUT LEGS LIMIT CONCURRENT TEMPERATURE TIMEOUT_S PAYLOAD_MAX_TOKENS DATASET \
-         PROFILE_AT PROFILE_WINDOW PROF_WAIT; do
+for v in W_SRC W POD_TAG OUT LEGS PROFILE_REQS PROFILE_STEPS PROFILE_MAX_TOKENS PROFILE_INDEX \
+         WARMUP_INDEX WARMUP_MAX_TOKENS PROFILE_DECODE_DELAY FIRST_TOKEN_WAIT SEND_WAIT_S \
+         PROF_WAIT TA_SRC; do
   printf '  %-22s = %s\n' "$v" "${!v}"
 done
 printf '  %-22s = pgoff: va=%s vl=%s | pgon: va=%s vl=%s\n' 代码 "$VA_OFF" "$VL_OFF" "$VA_ON" "$VL_ON"
+
+[[ -n "$TA_SRC" && -f "$TA_SRC" ]] || { echo "[ERR] 找不到 79dw4 流量文件（TA_SRC=${TA_SRC:-空}），设 TA_SRC=<文件> 重跑"; exit 1; }
 
 # ---- 前置检查：4 个 pod 都在 Running ----
 mapfile -t ALL_PODS < <(pods)
@@ -220,43 +227,40 @@ env_restore() {  # 从 envbak-orig 恢复 = 集群原状（per-group ON）
   log "[ok] per-group 环境变量已从快照恢复"
 }
 
-replay_start() {  # replay_start <leg> <m_ip> -> 写 $OUT/<leg>/replay.pid
-  local leg="$1" m="$2"
-  sudo mkdir -p "$OUT/$leg"
-  local tdir="$EVAL_ROOT/tatest/${leg}300_${DATASET}_$(date +%m%d_%H%M)"
-  sudo nohup env RUN_TAG="${leg}300" DATASET="$DATASET" \
-    SERVICE_URL="http://$m:8000" PREFLIGHT_URL="http://$m:7100" \
-    METRICS_URLS="$(dn_ips | paste -sd,)" \
-    MODEL=TeleChat3-285B CONCURRENT="$CONCURRENT" TEMPERATURE="$TEMPERATURE" \
-    TIMEOUT="$TIMEOUT_S" PAYLOAD_MAX_TOKENS="$PAYLOAD_MAX_TOKENS" LIMIT="$LIMIT" \
-    TATEST_DIR="$tdir" \
-    bash scripts/exp/tatest_pod_replay.sh > "/tmp/${leg}300.log" 2>&1 &
-  echo $! | sudo tee "$OUT/$leg/replay.pid" >/dev/null
-  log "[ok] 回放已起（RUN_TAG=${leg}300, LIMIT=$LIMIT）→ /tmp/${leg}300.log"
+send_fixed() {  # send_fixed <m_ip> <index> <reqs> <max_tokens> <logfile>  → 前台跑完；退出码透传
+  python3 "$SCRIPT_DIR/pergroup_prof_send.py" --src "$TA_SRC" --index "$2" \
+    --reqs "$3" --service "http://$1:8000" --max-tokens "$4" --out "$5"
 }
 
-profile_window() {  # profile_window <leg> <d1_ip>
-  local leg="$1" d1="$2"
-  curl -s --noproxy '*' "http://$d1:7100/metrics" | sudo tee "$OUT/$leg/metrics_win1.log" >/dev/null
-  log "窗口前 metrics 已抓（$d1:7100）"
-  log "START_PROFILE leg=$leg($(date '+%F %T'))"
-  curl -s --noproxy '*' -X POST "http://$d1:7100/start_profile" \
-    -H 'Content-Type: application/json' -d "{\"profile_prefix\":\"$leg\"}" | head -c 200
-  echo
-  sleep "$PROFILE_WINDOW"
-  curl -s --noproxy '*' -X POST "http://$d1:7100/stop_profile" | head -c 200
-  echo
-  curl -s --noproxy '*' "http://$d1:7100/metrics" | sudo tee "$OUT/$leg/metrics_win2.log" >/dev/null
-  log "STOP_PROFILE leg=$leg($(date '+%F %T'))，窗口后 metrics 已抓"
+wait_marker() {  # wait_marker <file> <pattern> <timeout_s> → 0=等到，1=超时
+  local f="$1" pat="$2" dl=$(( $(date +%s) + $3 ))
+  while [[ $(date +%s) -lt $dl ]]; do
+    grep -qa "$pat" "$f" 2>/dev/null && return 0
+    sleep 3
+  done
+  return 1
+}
+
+wait_pid() {  # wait_pid <pid> <timeout_s> → 0=自然结束，1=超时
+  local pid="$1" dl=$(( $(date +%s) + $2 ))
+  while [[ $(date +%s) -lt $dl ]]; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 5
+  done
+  return 1
+}
+
+metrics_snap() {  # metrics_snap <d1_ip> <outfile>
+  curl -s --noproxy '*' -m 10 "http://$1:7100/metrics" | sudo tee "$2" >/dev/null
 }
 
 wait_trace() {  # wait_trace <leg> -> echo rank0 ASCEND_PROFILER_OUTPUT 路径（空=失败）
   local leg="$1" deadline=$(( $(date +%s) + PROF_WAIT )) dir=""
   while :; do
-    dir=$(sudo find "$W/dnode/vllm_profile" -maxdepth 1 -type d -name "*${leg}*rank0*ascend_pt" -newer "$OUT/$leg/replay.pid" 2>/dev/null | head -1)
+    dir=$(sudo find "$W/dnode/vllm_profile" -maxdepth 1 -type d -name "*${leg}*rank0*ascend_pt" -newer "$OUT/$leg/timed_start.marker" 2>/dev/null | head -1)
     if [[ -z "$dir" ]]; then
-      # 兜底：前缀没进目录名（老版本）→ 取 replay.pid 之后新生成且带 rank0 的最新目录
-      dir=$(sudo find "$W/dnode/vllm_profile" -maxdepth 1 -type d -name "*rank0*ascend_pt" -newer "$OUT/$leg/replay.pid" 2>/dev/null | sort | tail -1)
+      # 兜底：前缀没进目录名（老版本）→ 取 timed_start 之后新生成且带 rank0 的最新目录
+      dir=$(sudo find "$W/dnode/vllm_profile" -maxdepth 1 -type d -name "*rank0*ascend_pt" -newer "$OUT/$leg/timed_start.marker" 2>/dev/null | sort | tail -1)
     fi
     if [[ -n "$dir" ]]; then
       kcsv=$(sudo find "$dir" -name kernel_details.csv 2>/dev/null | head -1)
@@ -271,24 +275,17 @@ collect() {  # collect <leg> <prof_dir>
   local leg="$1" pd="$2"
   sudo find "$pd/ASCEND_PROFILER_OUTPUT" -maxdepth 1 -type f \( -name 'kernel_details.csv' -o -name 'op_statistic.csv' -o -name 'step_trace_time.csv' -o -name 'api_statistic.csv' \) -exec cp -p {} "$OUT/$leg/" \; 2>/dev/null || true
   sudo chmod 644 "$OUT/$leg/"*.csv 2>/dev/null || true
-  cp "/tmp/${leg}300.log" "$OUT/$leg/replay.log" 2>/dev/null || true
   (ls -t "$W"/pnode/*.log 2>/dev/null | head -1 | sudo xargs -r grep -ahE 'Per-group KV pools|NPU KV cache size' 2>/dev/null | tail -3 || true) | sudo tee "$OUT/$leg/engine_pools.log" >/dev/null
   (ls -t "$W"/dnode/*.log 2>/dev/null | head -1 | sudo xargs -r grep -ahE 'Per-group KV pools' 2>/dev/null | tail -3 || true) | sudo tee -a "$OUT/$leg/engine_pools.log" >/dev/null
   log "[ok] $leg 产物已收进 $OUT/$leg/"
 }
 
-wait_replay_done() {  # wait_replay_done <leg>
-  local leg="$1" deadline=$(( $(date +%s) + REPLAY_WAIT_S ))
-  while [[ $(date +%s) -lt $deadline ]]; do
-    grep -qa '==== 完成' "/tmp/${leg}300.log" 2>/dev/null && { log "[ok] $leg 回放完成"; return 0; }
-    sleep 60
-  done
-  echo "[warn] $leg 回放 ${REPLAY_WAIT_S}s 未完成，先收现有产物" >&2
-}
-
 leg_run() {  # leg_run <leg>
   local leg="$1" lf="$OUT/$leg/leg.log"
   sudo mkdir -p "$OUT/$leg"
+  sudo chmod 777 "$OUT/$leg"
+  : > "$OUT/$leg/warmup.log" 2>/dev/null || true
+  : > "$OUT/$leg/timed.log" 2>/dev/null || true
   sudo touch "$OUT/$leg/leg_start.marker"
   log "======== 腿 $leg 开始 ========"
 
@@ -313,7 +310,7 @@ leg_run() {  # leg_run <leg>
   fi
   log "[ok] 引擎日志落在实验副本：$newest_log"
 
-  # 3.5) 配置生效性校验：pgoff 不能有 per-group 行、pgon 必须有——不匹配立即中止，不浪费 45 分钟回放
+  # 3.5) 配置生效性校验：pgoff 不能有 per-group 行、pgon 必须有——不匹配立即中止
   sleep 10
   pool_line=$( (ls -t "$W"/pnode/*.log 2>/dev/null | head -1 | sudo xargs -r grep -ah 'Per-group KV pools enabled' 2>/dev/null || true) | tail -1)
   if [[ "$leg" == "pgoff" && -n "$pool_line" ]]; then
@@ -329,14 +326,40 @@ leg_run() {  # leg_run <leg>
   (cd "$W" && yes y | sudo bash proxy.sh start) >> "$lf" 2>&1
   sleep 5
 
-  # 4) 回放 + 稳态窗口采集
+  # 4) 固定负载：预热（另一条 prompt，小 max_tokens）→ 定时负载（index=0，后台）
   m=$(sudo kubectl get pod -n "$NS" -o wide | grep -- "$POD_TAG" | grep pnode | grep master | awk '{print $6}')
   d1=$(dn_ips | head -1)
   log "P master=$m  D1=$d1（采集 D1 引擎）"
-  replay_start "$leg" "$m"
-  sleep "$PROFILE_AT"
-  profile_window "$leg" "$d1"
+  log "预热：index=$WARMUP_INDEX × $PROFILE_REQS 份，max_tokens=$WARMUP_MAX_TOKENS（前台，跑完即止）"
+  if ! send_fixed "$m" "$WARMUP_INDEX" "$PROFILE_REQS" "$WARMUP_MAX_TOKENS" "$OUT/$leg/warmup.log" >> "$lf" 2>&1; then
+    echo "[warn] 预热有失败（见 $OUT/$leg/warmup.log），继续" | sudo tee -a "$lf" >/dev/null
+  fi
+
+  sudo touch "$OUT/$leg/timed_start.marker"
+  nohup python3 "$SCRIPT_DIR/pergroup_prof_send.py" --src "$TA_SRC" --index "$PROFILE_INDEX" \
+    --reqs "$PROFILE_REQS" --service "http://$m:8000" \
+    --max-tokens "$PROFILE_MAX_TOKENS" --out "$OUT/$leg/timed.log" >/dev/null 2>&1 &
+  sender_pid=$!
+  echo "$sender_pid" > "$OUT/$leg/sender.pid"
+  log "定时负载已起：index=$PROFILE_INDEX × $PROFILE_REQS 份，max_tokens=$PROFILE_MAX_TOKENS → $OUT/$leg/timed.log"
+  if ! wait_marker "$OUT/$leg/timed.log" FIRST_TOKEN_ALL "$FIRST_TOKEN_WAIT"; then
+    echo "[ERR] $leg: ${FIRST_TOKEN_WAIT}s 内没有等到 FIRST_TOKEN_ALL（首 token 未到齐，见 $OUT/$leg/timed.log），中止" | sudo tee -a "$lf" >/dev/null
+    kill "$sender_pid" 2>/dev/null || true
+    exit 1
+  fi
+  sleep "$PROFILE_DECODE_DELAY"
+
+  # 5) 采集 PROFILE_STEPS 步（max_iterations 到数自动停；prefill 已完成，采的是纯 decode step）
+  metrics_snap "$d1" "$OUT/$leg/metrics_win1.log"
+  log "START_PROFILE leg=$leg max_iterations=$PROFILE_STEPS($(date '+%F %T'))"
+  curl -s --noproxy '*' -X POST "http://$d1:7100/start_profile" \
+    -H 'Content-Type: application/json' -d "{\"profile_prefix\":\"$leg\",\"max_iterations\":$PROFILE_STEPS}" | head -c 200
+  echo
   pd=$(wait_trace "$leg")
+  curl -s --noproxy '*' -X POST "http://$d1:7100/stop_profile" | head -c 200
+  echo
+  metrics_snap "$d1" "$OUT/$leg/metrics_win2.log"
+  log "STOP_PROFILE 已发（worker 达到 $PROFILE_STEPS 步自动停），窗口后 metrics 已抓"
   if [[ -z "$pd" ]]; then
     echo "[ERR] $leg: $PROF_WAIT 秒内没等到 kernel_details.csv（找 $W/dnode/vllm_profile/*${leg}*）" | sudo tee -a "$lf" >/dev/null
   else
@@ -344,11 +367,28 @@ leg_run() {  # leg_run <leg>
     collect "$leg" "$pd"
   fi
 
-  # 5) 等回放跑完（拿全腿打字率/AL 报告）
-  wait_replay_done "$leg"
-  log "== $leg 结果摘要 =="
-  (grep -aE 'Δaccepted|AL =|per-position|缓存命中率|打字率|TTFT|成功' "/tmp/${leg}300.log" | tail -8 || true) | sudo tee -a "$lf" >/dev/null
-  grep -aE 'Δaccepted|AL =|缓存命中率|打字率|TTFT|成功' "/tmp/${leg}300.log" | tail -6 || true
+  # 6) 等定时负载跑完 → 摘要（两腿对照：MD5_UNIQ/块数应一致；AL 来自窗口 metrics 差值）
+  if ! wait_pid "$sender_pid" "$SEND_WAIT_S"; then
+    echo "[warn] $leg 定时负载 ${SEND_WAIT_S}s 未结束（sender.pid=$sender_pid），先收现有产物" | sudo tee -a "$lf" >/dev/null
+  fi
+  al_line=$(python3 - "$OUT/$leg/metrics_win1.log" "$OUT/$leg/metrics_win2.log" <<'PY'
+import re, sys
+def load(p):
+    d = {}
+    for l in open(p, errors="replace"):
+        m = re.match(r'^(\S+?)(\{[^}]*\})?\s+([0-9.eE+-]+)\s*$', l.strip())
+        if m: d[m.group(1) + (m.group(2) or '')] = float(m.group(3))
+    return d
+a, b = load(sys.argv[1]), load(sys.argv[2])
+def delta(suf):
+    return sum(v - a.get(k, 0.0) for k, v in b.items() if k.split('{')[0].endswith(suf))
+acc, dr = delta('spec_decode_num_accepted_tokens_total'), delta('spec_decode_num_drafts_total')
+print(f"窗口 Δaccepted {acc:.0f}  Δdrafts {dr:.0f}  → AL = {1 + acc / dr:.4f}" if dr else "窗口没有 spec_decode 指标（AL 算不出）")
+PY
+)
+  log "== $leg 摘要：$al_line"
+  (grep -aE 'SEND_ALL|FIRST_TOKEN_ALL|ALL_DONE|MD5_UNIQ|REQ .* (OK|ERR)' "$OUT/$leg/timed.log" | tail -14 || true) | sudo tee -a "$lf" >/dev/null
+  grep -aE 'FIRST_TOKEN_ALL|ALL_DONE|MD5_UNIQ' "$OUT/$leg/timed.log" || true
 }
 
 # ---------------- 主流程 ----------------
