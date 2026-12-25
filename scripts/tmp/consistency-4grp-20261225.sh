@@ -187,8 +187,11 @@ done
 
 # ---------- 4) 对比（宿主机 python3） ----------
 python3 - "$DIR" <<'PY'
-import json, sys, os
+import json, sys, os, re
 d = sys.argv[1]
+def norm(m):
+    # 归一化每次请求随机生成的 tool_call id（call_xxx / chatcmpl-tool-xxx），否则逐字比较必然误报
+    return re.sub(r"(call_|chatcmpl-tool-)[0-9a-zA-Z]+", "ID", json.dumps(m, ensure_ascii=False, sort_keys=True))
 def load(g):
     r = {}
     p = os.path.join(d, f"out_{g}.jsonl")
@@ -208,7 +211,7 @@ for g in "BCD":
         a, b = base[i], other.get(i)
         if b is None: diff_i += 1; diffs.append(f"#{i}: 缺失"); continue
         if "ERROR" in str(a.get("finish")) or "ERROR" in str(b.get("finish")): err += 1; diffs.append(f"#{i}: ERROR a={a.get('finish')} b={b.get('finish')}"); continue
-        if json.dumps(a.get("message"), ensure_ascii=False, sort_keys=True) == json.dumps(b.get("message"), ensure_ascii=False, sort_keys=True) and a.get("finish") == b.get("finish"):
+        if norm(a.get("message")) == norm(b.get("message")) and a.get("finish") == b.get("finish"):
             same += 1
         else:
             diff_i += 1
@@ -216,7 +219,7 @@ for g in "BCD":
     report.append(f"## A vs {g}（{names.get(g,g)}）：一致 {same} / 差异 {diff_i} / 错误 {err}")
     report += ["  " + x for x in diffs[:20]]
     report.append("")
-report.append("（一致=choices.message 与 finish_reason 逐字相同；出现差异 => 该组改动影响输出）")
+report.append("（一致=归一化随机 tool_call id 后 message 与 finish_reason 相同；出现差异 => 该组改动影响输出）")
 txt = "\n".join(report)
 open(os.path.join(d, "report.md"), "w", encoding="utf-8").write(txt)
 print(txt)
