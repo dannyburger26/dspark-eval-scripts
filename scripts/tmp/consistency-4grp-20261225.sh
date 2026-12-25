@@ -104,6 +104,15 @@ export ASCEND_LAUNCH_BLOCKING=1
 # 容器里 LOCAL_RANK 被全局污染成 '0,1,...,15'（vllm envs.py int() 解析失败会杀掉全部 WorkerProc，
 # 与 start_treedspark.sh 的 env -u 同一问题）；启动前必须清掉这组残留变量。
 unset LOCAL_RANK RANK WORLD_SIZE MASTER_ADDR MASTER_PORT 2>/dev/null || true
+# 网络绑定（hostNetwork pod，与 4 节点 run_dp_template 的 eno0 同款）：不绑的话 HCCL 会在
+# dspark 首次 forward 懒建第二个通信组时选错接口（flannel overlay 100.97.x.x）→ EI0015 超时。
+LOCAL_IP=$(hostname -i | awk '{print $1}')
+export HCCL_IF_IP=$LOCAL_IP
+export GLOO_SOCKET_IFNAME=eno0
+export TP_SOCKET_IFNAME=eno0
+export HCCL_SOCKET_IFNAME=eno0
+export HCCL_EXEC_TIMEOUT=600
+export HCCL_CONNECT_TIMEOUT=600
 SPEC='{"method":"dspark","num_speculative_tokens":7,"draft_decode_context_parallel_size":1,"model":"'$DRAFT'"}'
 case "$G" in
   A) SPEC_ARGS=() ;;
