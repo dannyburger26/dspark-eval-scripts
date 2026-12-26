@@ -79,7 +79,7 @@ for ip in $(sudo kubectl get pod -n "$NS" -o wide | grep -- "$POD_TAG" | awk '{p
   code=$(curl -s --noproxy '*' -m 3 -o /dev/null -w '%{http_code}' "http://$ip:7100/v1/models" 2>/dev/null)
   [[ "$code" == "200" ]] || { echo "[ERR] $ip:7100 not ready ($code); 本脚本不重启引擎，请先起好服务" >&2; exit 1; }
 done
-curl -sf --noproxy '*' -m 5 "http://$PM:8000/v1/models" >/dev/null 2>&1 || { echo "[ERR] proxy http://$PM:8000/v1/models 不可达（先 proxy.sh start）" >&2; exit 1; }
+pcode=$(curl -s --noproxy '*' -m 5 -o /dev/null -w '%{http_code}' "http://$PM:8000/v1/models" 2>/dev/null); [[ "$pcode" != "000" ]] || { echo "[ERR] proxy http://$PM:8000 不可达（curl=%{http_code}，先 proxy.sh start）" >&2; exit 1; }; echo "[ok] proxy $PM:8000 reachable (GET /v1/models -> HTTP $pcode; 404 也说明端口在)"
 
 ENV_P=$(check_env "tele-4nodes-1m-pnode-yfb-${POD_TAG}-master-0")
 ENV_D=$(check_env "tele-4nodes-1m-dnode-yfb-${POD_TAG}-master-0")
