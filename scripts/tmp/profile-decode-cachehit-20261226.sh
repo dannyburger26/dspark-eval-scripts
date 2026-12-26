@@ -28,7 +28,7 @@ cd "$EVAL_ROOT" || exit 1
 NS=lql
 POD_TAG="${POD_TAG:-pergroup-ttft}"
 W="${W:-/hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M-cmp-pergroup-ttft}"
-OUT="${OUT:-/hpfs/huawei/yfb/cachehit-prof-20261226-v3}"
+OUT="${OUT:-/hpfs/huawei/yfb/cachehit-prof-20261226-v4}"
 TA_SRC="${TA_SRC:-$(ls /hpfs/huawei/lzx/TA-dataset/100/*79dw4* 2>/dev/null | head -1)}"
 EXPECT_PG="${EXPECT_PG:-1}"  # 1=per-group ON (默认 T 组)；0=对照组 N/PG off
 PROFILE_INDEXES="${PROFILE_INDEXES:-600 1200}"
@@ -40,6 +40,9 @@ PROFILE_DECODE_DELAY="${PROFILE_DECODE_DELAY:-0}"
 PROFILE_COLLECT_S="${PROFILE_COLLECT_S:-6}"  # start_profile 后固定采这么久就 stop（避免等 max_iterations 未达到而死等）
 FIRST_TOKEN_WAIT="${FIRST_TOKEN_WAIT:-1200}"
 PROF_WAIT="${PROF_WAIT:-300}"
+ANALYSE="${ANALYSE:-1}"            # /stop_profile 只落原始 PROF_*；默认对 rank0 调 torch_npu.profiler.profiler.analyse 生成 kernel_details.csv
+ANALYSE_RANK_RE="${ANALYSE_RANK_RE:-_rank0_}"
+DPOD="${DPOD:-tele-4nodes-1m-dnode-yfb-${POD_TAG}-master-0}"
 SEND_WAIT_S="${SEND_WAIT_S:-2400}"
 
 log() { echo "[$(date '+%F %T')] $*"; }
@@ -123,6 +126,11 @@ collect() {  # collect <leg> <prof_dir> -> $OUT/<leg>/traces/<rank>/...
   sudo chmod 644 "$OUT/$leg/traces/$tag/"*.csv 2>/dev/null || true
 }
 
+analyse_rank() {  # analyse_rank <raw_dir> <logfile>  (在 D pod 内运行 torch_npu analyse，~40s)
+  local raw="$1" logf="$2"
+  sudo kubectl exec "$DPOD" -n "$NS" -- bash -lc "PY=\$(ps -eo args | grep 'bin/[v]llm serve' | head -1 | awk '{print \$1}'); [ -x \"\$PY\" ] || PY=python3; \"\$PY\" -c \"from torch_npu.profiler.profiler import analyse; analyse('$raw')\"" >> "$logf" 2>&1
+}
+
 summarize_leg() {  # summarize_leg <leg>
   local leg="$1" d="$OUT/$leg"
   python3 - "$d/timed.log" "$d/metrics_win1.log" "$d/metrics_win2.log" <<'PY'
@@ -192,13 +200,25 @@ for idx in $PROFILE_INDEXES; do
     curl -s --noproxy '*' -m 10 -X POST "http://$D1:7100/stop_profile" | tee -a "$d/leg.log" >/dev/null
     metrics_snap "$D1" "$d/metrics_win2.log"
     log "stop_profile sent; waiting trace up to ${PROF_WAIT}s"
+    if [[ "$ANALYSE" == "1" ]]; then
+      raw=""; for _i in $(seq 1 12); do raw=$(sudo find "$W/dnode/vllm_profile" -maxdepth 1 -type d -name "*${leg}*${ANALYSE_RANK_RE}*_ascend_pt" -newer "$d/timed_start.marker" 2>/dev/null | sort | head -1); [[ -n "$raw" ]] && break; sleep 3; done
+      if [[ -n "$raw" ]]; then
+        log "manual analyse on $raw (torch_npu profiler.analyse, ~40s) via $DPOD"
+        analyse_rank "$raw" "$d/analyse.log" &
+        apid=$!
+      else
+        log "[WARN] $leg: raw *_ascend_pt dir for rank regex ${ANALYSE_RANK_RE} not found; skip analyse"
+      fi
+    fi
     pdlist=$(wait_trace "$leg" "$d/timed_start.marker")
+    if [[ -n "${apid:-}" ]] && kill -0 "$apid" 2>/dev/null; then log "analyse still running (pid=$apid), keep waiting for CSV..."; fi
     if [[ -n "$pdlist" ]]; then
       for pd in $pdlist; do collect "$leg" "$pd"; done
       echo "trace_dirs=$pdlist" | tee -a "$d/leg.log" >/dev/null
       log "trace collected: $pdlist"
     else
-      log "[WARN] $leg: no kernel_details.csv within ${PROF_WAIT}s (D1 may have received no steps; check leg.log/timed.log)"
+      log "[WARN] $leg: no kernel_details.csv within ${PROF_WAIT}s (D1 may have received no steps; check leg.log/timed.log/analyse.log)"
+      [[ -f "$d/analyse.log" ]] && { log "--- analyse.log tail ---"; tail -n 8 "$d/analyse.log"; }
     fi
     if ! wait_pid "$sender" "$SEND_WAIT_S"; then
       echo "[warn] $leg sender not done in ${SEND_WAIT_S}s" | tee -a "$d/leg.log" >/dev/null
@@ -216,4 +236,4 @@ sudo cat "$OUT/summary.tsv" 2>/dev/null || true
 echo
 echo "产物目录: $OUT/{miss_*,hit_*,hit2_*}/ (traces/<rank>/kernel_details.csv)"
 echo "打包 command: sudo tar -C $OUT -czf $OUT/results.tgz summary.tsv miss_* hit_* hit2_* 2>/dev/null; ls -lh $OUT/results.tgz"
-echo "各 leg 关键文件: kernel_details.csv / op_statistic.csv / step_trace_time.csv / metrics_win1.log / metrics_win2.log / timed.log / leg.log"
+echo "各 leg 关键文件: traces/rank*/kernel_details.csv / op_statistic.csv / step_trace_time.csv / metrics_win1.log / metrics_win2.log / timed.log / leg.log / analyse.log"
