@@ -28,16 +28,18 @@ cd "$EVAL_ROOT" || exit 1
 NS=lql
 POD_TAG="${POD_TAG:-pergroup-ttft}"
 W="${W:-/hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M-cmp-pergroup-ttft}"
-OUT="${OUT:-/hpfs/huawei/yfb/cachehit-prof-20261226}"
+OUT="${OUT:-/hpfs/huawei/yfb/cachehit-prof-20261226-v2}"
 TA_SRC="${TA_SRC:-$(ls /hpfs/huawei/lzx/TA-dataset/100/*79dw4* 2>/dev/null | head -1)}"
 EXPECT_PG="${EXPECT_PG:-1}"  # 1=per-group ON (默认 T 组)；0=对照组 N/PG off
-PROFILE_INDEXES="${PROFILE_INDEXES:-600 1200 1800}"
+PROFILE_INDEXES="${PROFILE_INDEXES:-600 1200}"
+NONCE="${NONCE:-$(date +%s)-$$}"  # 每次运行唯一；拼到 prompt 开头强制真 miss，防共享前缀/外部存储命中
 PROFILE_REQS="${PROFILE_REQS:-16}"
 PROFILE_MAX_TOKENS="${PROFILE_MAX_TOKENS:-512}"
 PROFILE_STEPS="${PROFILE_STEPS:-60}"
-PROFILE_DECODE_DELAY="${PROFILE_DECODE_DELAY:-3}"
+PROFILE_DECODE_DELAY="${PROFILE_DECODE_DELAY:-0}"
+PROFILE_COLLECT_S="${PROFILE_COLLECT_S:-6}"  # start_profile 后固定采这么久就 stop（避免等 max_iterations 未达到而死等）
 FIRST_TOKEN_WAIT="${FIRST_TOKEN_WAIT:-1200}"
-PROF_WAIT="${PROF_WAIT:-600}"
+PROF_WAIT="${PROF_WAIT:-300}"
 SEND_WAIT_S="${SEND_WAIT_S:-2400}"
 
 log() { echo "[$(date '+%F %T')] $*"; }
@@ -104,7 +106,8 @@ wait_trace() {  # wait_trace <leg> <tagfile>
     dir=$(sudo find "$W/dnode/vllm_profile" -maxdepth 1 -type d -name "*${leg}*rank0*ascend_pt" -newer "$marker" 2>/dev/null | sort | tail -1)
     [[ -z "$dir" ]] && dir=$(sudo find "$W/dnode/vllm_profile" -maxdepth 1 -type d -name "*rank0*ascend_pt" -newer "$marker" 2>/dev/null | sort | tail -1)
     if [[ -n "$dir" ]]; then kcsv=$(sudo find "$dir" -name kernel_details.csv 2>/dev/null | head -1); [[ -n "$kcsv" ]] && { echo "$dir"; return 0; }; fi
-    sleep 15; i=$((i+15))
+    if (( i % 30 == 0 )); then log "  wait kernel_details (${leg}): elapsed=${i}s dir=${dir:-none}"; fi
+    sleep 5; i=$((i+5))
   done
   return 1
 }
@@ -142,41 +145,57 @@ PY
 
 # ---------- 主流程 ----------
 sudo mkdir -p "$OUT"; sudo chmod 777 "$OUT"
-log "BEGIN indexes=[$PROFILE_INDEXES] reqs=$PROFILE_REQS max_tokens=$PROFILE_MAX_TOKENS steps=$PROFILE_STEPS"
+printf 'leg\tsummary\ttrace_dir\n' | sudo tee "$OUT/summary.tsv" >/dev/null
+log "BEGIN OUT=$OUT indexes=[$PROFILE_INDEXES] reqs=$PROFILE_REQS max_tokens=$PROFILE_MAX_TOKENS steps=$PROFILE_STEPS collect_s=$PROFILE_COLLECT_S NONCE=$NONCE"
 for idx in $PROFILE_INDEXES; do
+  PREFIX="cachehit-${NONCE}-idx${idx}: "
   for cond in miss hit hit2; do
     leg="${cond}_${idx}"
     d="$OUT/$leg"
     sudo mkdir -p "$d"; sudo chmod 777 "$d"
     : > "$d/timed.log"; sudo touch "$d/timed_start.marker"
-    log "==== leg $leg (index=$idx, cond=$cond) ===="
+    log "==== leg $leg (index=$idx, cond=$cond, prefix='${PREFIX}') ===="
     nohup python3 "$SCRIPT_DIR/pergroup_prof_send.py" --src "$TA_SRC" --index "$idx" \
-      --reqs "$PROFILE_REQS" --service "http://$PM:8000" --max-tokens "$PROFILE_MAX_TOKENS" --temp 0 \
-      --out "$d/timed.log" >/dev/null 2>&1 &
+      --prefix-text "$PREFIX" --reqs "$PROFILE_REQS" --service "http://$PM:8000" \
+      --max-tokens "$PROFILE_MAX_TOKENS" --temp 0 --out "$d/timed.log" >/dev/null 2>&1 &
     sender=$!; echo "$sender" > "$d/sender.pid"
-    if ! wait_marker "$d/timed.log" FIRST_TOKEN_ALL "$FIRST_TOKEN_WAIT"; then
-      echo "[ERR] $leg: ${FIRST_TOKEN_WAIT}s 内未等到 FIRST_TOKEN_ALL（见 $d/timed.log）" | sudo tee -a "$d/leg.log" >/dev/null
+    log "sender pid=$sender; waiting FIRST_TOKEN_ALL (up to ${FIRST_TOKEN_WAIT}s)"
+    waited=0; okmark=0
+    while (( waited < FIRST_TOKEN_WAIT )); do
+      if grep -qa 'FIRST_TOKEN_ALL' "$d/timed.log" 2>/dev/null; then okmark=1; break; fi
+      if ! kill -0 "$sender" 2>/dev/null; then log "[WARN] $leg sender exited before FIRST_TOKEN_ALL (see timed.log)"; break; fi
+      if (( waited % 30 == 0 )); then log "  wait FIRST_TOKEN_ALL: first=$(grep -ac 'FIRST_TOKEN ' "$d/timed.log" 2>/dev/null || echo 0)/${PROFILE_REQS} elapsed=${waited}s"; fi
+      sleep 5; waited=$((waited+5))
+    done
+    if [[ "$okmark" != 1 ]]; then
+      echo "[ERR] $leg: FIRST_TOKEN_ALL not reached within ${FIRST_TOKEN_WAIT}s" | sudo tee -a "$d/leg.log" >/dev/null
       kill "$sender" 2>/dev/null || true
+      printf '%s\t%s\n' "$leg" "ERR_NO_FIRST_TOKEN_ALL" | sudo tee -a "$OUT/summary.tsv" >/dev/null
       continue
     fi
+    log "FIRST_TOKEN_ALL seen; sleep ${PROFILE_DECODE_DELAY}s then start_profile on D1=$D1"
     sleep "$PROFILE_DECODE_DELAY"
     metrics_snap "$D1" "$d/metrics_win1.log"
     curl -s --noproxy '*' -m 10 -X POST "http://$D1:7100/start_profile" -H 'Content-Type: application/json' -d "{\"profile_prefix\":\"$leg\",\"max_iterations\":$PROFILE_STEPS}" | tee -a "$d/leg.log" >/dev/null
-    pd=$(wait_trace "$leg" "$d/timed_start.marker")
+    log "start_profile sent; collecting ${PROFILE_COLLECT_S}s before stop_profile"
+    sleep "$PROFILE_COLLECT_S"
     curl -s --noproxy '*' -m 10 -X POST "http://$D1:7100/stop_profile" | tee -a "$d/leg.log" >/dev/null
     metrics_snap "$D1" "$d/metrics_win2.log"
+    log "stop_profile sent; waiting trace up to ${PROF_WAIT}s"
+    pd=$(wait_trace "$leg" "$d/timed_start.marker")
     if [[ -n "$pd" ]]; then
       echo "trace_dir=$pd" | tee -a "$d/leg.log" >/dev/null
       collect "$leg" "$pd"
+      log "trace collected: $pd"
     else
-      echo "[WARN] $leg: ${PROF_WAIT}s 内没等到 kernel_details.csv（$D1 可能没分到请求；检查 timed.log 与 D 日志）" | tee -a "$d/leg.log" >/dev/null
+      log "[WARN] $leg: no kernel_details.csv within ${PROF_WAIT}s (D1 may have received no steps; check leg.log/timed.log)"
     fi
     if ! wait_pid "$sender" "$SEND_WAIT_S"; then
-      echo "[warn] $leg sender 未在 ${SEND_WAIT_S}s 内结束" | tee -a "$d/leg.log" >/dev/null
+      echo "[warn] $leg sender not done in ${SEND_WAIT_S}s" | tee -a "$d/leg.log" >/dev/null
       kill "$sender" 2>/dev/null || true
     fi
     sum=$(summarize_leg "$leg" 2>/dev/null || true)
-    printf '%s\t%s\t%s\n' "$leg" "$sum" "$pd" | sudo tee -a "$OUT/summary.tsv" >/dev/null
+    printf '%s\t%s\t%s\n' "$leg" "$sum" "${pd:-NO_TRACE}" | sudo tee -a "$OUT/summary.tsv" >/dev/null
     log "== $leg 摘要: $sum"
     sleep 5
   done
@@ -185,6 +204,6 @@ log "ALL DONE"
 echo "--- summary.tsv ---"
 sudo cat "$OUT/summary.tsv" 2>/dev/null || true
 echo
-echo "产物目录: $OUT/{miss_*,hit_*}/"
-echo "打包 command: sudo tar -C $OUT -czf $OUT/results.tgz summary.tsv miss_* hit_* 2>/dev/null; ls -lh $OUT/results.tgz"
+echo "产物目录: $OUT/{miss_*,hit_*,hit2_*}/"
+echo "打包 command: sudo tar -C $OUT -czf $OUT/results.tgz summary.tsv miss_* hit_* hit2_* 2>/dev/null; ls -lh $OUT/results.tgz"
 echo "各 leg 关键文件: kernel_details.csv / op_statistic.csv / step_trace_time.csv / metrics_win1.log / metrics_win2.log / timed.log / leg.log"

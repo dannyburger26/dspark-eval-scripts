@@ -54,6 +54,7 @@ def main():
     ap.add_argument("--model", default="TeleChat3-285B")
     ap.add_argument("--max-tokens", type=int, default=512)
     ap.add_argument("--temp", type=float, default=0.0)
+    ap.add_argument("--prefix-text", default="", help="prepend this unique nonce to messages[0].content to force a genuine cache miss")
     ap.add_argument("--out", default=None)
     ap.add_argument("--timeout", type=float, default=1800)
     args = ap.parse_args()
@@ -66,8 +67,14 @@ def main():
             print(msg, file=log, flush=True)
 
     p = load_payload(args.src, args.index)
-    say(f"[send] src={args.src} index={args.index} reqs={args.reqs} "
-        f"max_tokens={args.max_tokens} temp={args.temp} msg_chars={len(json.dumps(p['messages']))}")
+    if args.prefix_text and p.get("messages"):
+        c = p["messages"][0].get("content")
+        if isinstance(c, str):
+            p["messages"][0]["content"] = args.prefix_text + c
+        elif isinstance(c, list):
+            p["messages"][0]["content"] = [{"type": "text", "text": args.prefix_text}] + c
+    say(f"[send] src={args.src} index={args.index} reqs={args.reqs} max_tokens={args.max_tokens} temp={args.temp} "
+        f"prefix_len={len(args.prefix_text)} prefix_head={args.prefix_text[:48]!r} msg_chars={len(json.dumps(p['messages']))}")
 
     # 该服务器 shell 里 export 了 http_proxy，必须显式绕开
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
