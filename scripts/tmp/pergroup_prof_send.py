@@ -17,6 +17,7 @@ temperature=0（贪心，两腿输出内容应逐字一致——四组一致性�
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import sys
@@ -67,14 +68,8 @@ def main():
             print(msg, file=log, flush=True)
 
     p = load_payload(args.src, args.index)
-    if args.prefix_text and p.get("messages"):
-        c = p["messages"][0].get("content")
-        if isinstance(c, str):
-            p["messages"][0]["content"] = args.prefix_text + c
-        elif isinstance(c, list):
-            p["messages"][0]["content"] = [{"type": "text", "text": args.prefix_text}] + c
     say(f"[send] src={args.src} index={args.index} reqs={args.reqs} max_tokens={args.max_tokens} temp={args.temp} "
-        f"prefix_len={len(args.prefix_text)} prefix_head={args.prefix_text[:48]!r} msg_chars={len(json.dumps(p['messages']))}")
+        f"prefix_template={args.prefix_text!r} msg_chars={len(json.dumps(p['messages']))}")
 
     # 该服务器 shell 里 export 了 http_proxy，必须显式绕开
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -85,9 +80,18 @@ def main():
     lock = threading.Lock()
 
     def worker(i):
+        msgs = p["messages"]
+        if args.prefix_text:
+            msgs = copy.deepcopy(p["messages"])
+            pfx = args.prefix_text.replace("{i}", str(i))
+            c = msgs[0].get("content")
+            if isinstance(c, str):
+                msgs[0]["content"] = pfx + c
+            elif isinstance(c, list):
+                msgs[0]["content"] = [{"type": "text", "text": pfx}] + c
         q = {
             "model": args.model,
-            "messages": p["messages"],
+            "messages": msgs,
             "temperature": args.temp,
             "max_tokens": args.max_tokens,
             "seed": 1024,

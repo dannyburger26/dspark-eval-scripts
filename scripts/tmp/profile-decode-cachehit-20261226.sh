@@ -28,7 +28,7 @@ cd "$EVAL_ROOT" || exit 1
 NS=lql
 POD_TAG="${POD_TAG:-pergroup-ttft}"
 W="${W:-/hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M-cmp-pergroup-ttft}"
-OUT="${OUT:-/hpfs/huawei/yfb/cachehit-prof-20261226-v2}"
+OUT="${OUT:-/hpfs/huawei/yfb/cachehit-prof-20261226-v3}"
 TA_SRC="${TA_SRC:-$(ls /hpfs/huawei/lzx/TA-dataset/100/*79dw4* 2>/dev/null | head -1)}"
 EXPECT_PG="${EXPECT_PG:-1}"  # 1=per-group ON (默认 T 组)；0=对照组 N/PG off
 PROFILE_INDEXES="${PROFILE_INDEXES:-600 1200}"
@@ -100,18 +100,28 @@ fi
 wait_marker() { local f="$1" pat="$2" t="$3" i=0; while (( i < t )); do grep -qa "$pat" "$f" 2>/dev/null && return 0; sleep 3; i=$((i+3)); done; return 1; }
 wait_pid() { local pid="$1" t="$2" i=0; while (( i < t )); do kill -0 "$pid" 2>/dev/null || return 0; sleep 5; i=$((i+5)); done; return 1; }
 metrics_snap() { curl -s --noproxy '*' -m 10 "http://$1:7100/metrics" | sudo tee "$2" >/dev/null; }
-wait_trace() {  # wait_trace <leg> <tagfile>
-  local leg="$1" marker="$2" i=0 dir="" kcsv=""
+wait_trace() {  # wait_trace <leg> <tagfile> -> echo space-separated dirs that contain kernel_details.csv
+  local leg="$1" marker="$2" i=0 d csv found=""
   while (( i < PROF_WAIT )); do
-    dir=$(sudo find "$W/dnode/vllm_profile" -maxdepth 1 -type d -name "*${leg}*rank0*ascend_pt" -newer "$marker" 2>/dev/null | sort | tail -1)
-    [[ -z "$dir" ]] && dir=$(sudo find "$W/dnode/vllm_profile" -maxdepth 1 -type d -name "*rank0*ascend_pt" -newer "$marker" 2>/dev/null | sort | tail -1)
-    if [[ -n "$dir" ]]; then kcsv=$(sudo find "$dir" -name kernel_details.csv 2>/dev/null | head -1); [[ -n "$kcsv" ]] && { echo "$dir"; return 0; }; fi
-    if (( i % 30 == 0 )); then log "  wait kernel_details (${leg}): elapsed=${i}s dir=${dir:-none}"; fi
+    found=""
+    for d in $(sudo find "$W/dnode/vllm_profile" -maxdepth 1 -type d -name "*${leg}*ascend_pt" -newer "$marker" 2>/dev/null | sort); do
+      csv=$(sudo find "$d" -maxdepth 4 -type f -name kernel_details.csv 2>/dev/null | head -1)
+      [[ -n "$csv" ]] && found="$found $d"
+    done
+    if [[ -n "$found" ]]; then echo "${found# }"; return 0; fi
+    if (( i % 30 == 0 )); then log "  wait kernel_details (${leg}): elapsed=${i}s dirs=$(sudo find "$W/dnode/vllm_profile" -maxdepth 1 -type d -name "*${leg}*ascend_pt" -newer "$marker" 2>/dev/null | wc -l)"; fi
     sleep 5; i=$((i+5))
   done
   return 1
 }
-collect() { local leg="$1" pd="$2"; sudo find "$pd/ASCEND_PROFILER_OUTPUT" -maxdepth 1 -type f \( -name 'kernel_details.csv' -o -name 'op_statistic.csv' -o -name 'step_trace_time.csv' -o -name 'api_statistic.csv' \) -exec cp -p {} "$OUT/$leg/" \; 2>/dev/null || true; sudo chmod 644 "$OUT/$leg/"*.csv 2>/dev/null || true; }
+collect() {  # collect <leg> <prof_dir> -> $OUT/<leg>/traces/<rank>/...
+  local leg="$1" pd="$2" tag
+  tag=$(basename "$pd" | sed -E 's/.*_rank([0-9]+)_.*/rank\1/')
+  [[ "$tag" == rank* ]] || tag=$(basename "$pd")
+  sudo mkdir -p "$OUT/$leg/traces/$tag"; sudo chmod 777 "$OUT/$leg/traces/$tag"
+  sudo find "$pd" -maxdepth 5 -type f \( -name 'kernel_details.csv' -o -name 'op_statistic.csv' -o -name 'step_trace_time.csv' -o -name 'api_statistic.csv' \) -exec cp -p {} "$OUT/$leg/traces/$tag/" \; 2>/dev/null || true
+  sudo chmod 644 "$OUT/$leg/traces/$tag/"*.csv 2>/dev/null || true
+}
 
 summarize_leg() {  # summarize_leg <leg>
   local leg="$1" d="$OUT/$leg"
@@ -148,7 +158,7 @@ sudo mkdir -p "$OUT"; sudo chmod 777 "$OUT"
 printf 'leg\tsummary\ttrace_dir\n' | sudo tee "$OUT/summary.tsv" >/dev/null
 log "BEGIN OUT=$OUT indexes=[$PROFILE_INDEXES] reqs=$PROFILE_REQS max_tokens=$PROFILE_MAX_TOKENS steps=$PROFILE_STEPS collect_s=$PROFILE_COLLECT_S NONCE=$NONCE"
 for idx in $PROFILE_INDEXES; do
-  PREFIX="cachehit-${NONCE}-idx${idx}: "
+  PREFIX="cachehit-${NONCE}-idx${idx}-req{i}: "  # {i} 由 sender 按请求号替换：16 条各用不同前缀，避免同批互相命中
   for cond in miss hit hit2; do
     leg="${cond}_${idx}"
     d="$OUT/$leg"
@@ -164,7 +174,7 @@ for idx in $PROFILE_INDEXES; do
     while (( waited < FIRST_TOKEN_WAIT )); do
       if grep -qa 'FIRST_TOKEN_ALL' "$d/timed.log" 2>/dev/null; then okmark=1; break; fi
       if ! kill -0 "$sender" 2>/dev/null; then log "[WARN] $leg sender exited before FIRST_TOKEN_ALL (see timed.log)"; break; fi
-      if (( waited % 30 == 0 )); then log "  wait FIRST_TOKEN_ALL: first=$(grep -ac 'FIRST_TOKEN ' "$d/timed.log" 2>/dev/null || echo 0)/${PROFILE_REQS} elapsed=${waited}s"; fi
+      if (( waited % 30 == 0 )); then nfirst=$(grep -ac 'FIRST_TOKEN ' "$d/timed.log" 2>/dev/null); nfirst=${nfirst:-0}; log "  wait FIRST_TOKEN_ALL: first=${nfirst}/${PROFILE_REQS} elapsed=${waited}s"; fi
       sleep 5; waited=$((waited+5))
     done
     if [[ "$okmark" != 1 ]]; then
@@ -182,11 +192,11 @@ for idx in $PROFILE_INDEXES; do
     curl -s --noproxy '*' -m 10 -X POST "http://$D1:7100/stop_profile" | tee -a "$d/leg.log" >/dev/null
     metrics_snap "$D1" "$d/metrics_win2.log"
     log "stop_profile sent; waiting trace up to ${PROF_WAIT}s"
-    pd=$(wait_trace "$leg" "$d/timed_start.marker")
-    if [[ -n "$pd" ]]; then
-      echo "trace_dir=$pd" | tee -a "$d/leg.log" >/dev/null
-      collect "$leg" "$pd"
-      log "trace collected: $pd"
+    pdlist=$(wait_trace "$leg" "$d/timed_start.marker")
+    if [[ -n "$pdlist" ]]; then
+      for pd in $pdlist; do collect "$leg" "$pd"; done
+      echo "trace_dirs=$pdlist" | tee -a "$d/leg.log" >/dev/null
+      log "trace collected: $pdlist"
     else
       log "[WARN] $leg: no kernel_details.csv within ${PROF_WAIT}s (D1 may have received no steps; check leg.log/timed.log)"
     fi
@@ -195,7 +205,7 @@ for idx in $PROFILE_INDEXES; do
       kill "$sender" 2>/dev/null || true
     fi
     sum=$(summarize_leg "$leg" 2>/dev/null || true)
-    printf '%s\t%s\t%s\n' "$leg" "$sum" "${pd:-NO_TRACE}" | sudo tee -a "$OUT/summary.tsv" >/dev/null
+    printf '%s\t%s\t%s\n' "$leg" "$sum" "$(echo ${pdlist:-NO_TRACE} | tr ' ' ',')" | sudo tee -a "$OUT/summary.tsv" >/dev/null
     log "== $leg 摘要: $sum"
     sleep 5
   done
@@ -204,6 +214,6 @@ log "ALL DONE"
 echo "--- summary.tsv ---"
 sudo cat "$OUT/summary.tsv" 2>/dev/null || true
 echo
-echo "产物目录: $OUT/{miss_*,hit_*,hit2_*}/"
+echo "产物目录: $OUT/{miss_*,hit_*,hit2_*}/ (traces/<rank>/kernel_details.csv)"
 echo "打包 command: sudo tar -C $OUT -czf $OUT/results.tgz summary.tsv miss_* hit_* hit2_* 2>/dev/null; ls -lh $OUT/results.tgz"
 echo "各 leg 关键文件: kernel_details.csv / op_statistic.csv / step_trace_time.csv / metrics_win1.log / metrics_win2.log / timed.log / leg.log"
