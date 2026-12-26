@@ -4,6 +4,7 @@
 # 目的：在**同一个正在运行的 PG=1 服务**上，对同一条 prompt × N 份并发：
 #   miss 腿 = 该 prompt 首次出现（prefix cache 冷）
 #   hit  腿 = 同一 prompt 再发一遍（prefix cache 热；sender 日志会打印 cached_tokens 验证）
+#   hit2 腿 = 同一 prompt 第三次（hit 重复，用于 A/A 噪声/顺序对照，可选）
 # 采 D1 的 kernel_details / op_statistic / step_trace_time / api_statistic + 窗口前后 /metrics，
 # 同时从客户端 timed.log 取每条请求的 cached_tokens / completion_tokens / tpot_s。
 #
@@ -29,6 +30,7 @@ POD_TAG="${POD_TAG:-pergroup-ttft}"
 W="${W:-/hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M-cmp-pergroup-ttft}"
 OUT="${OUT:-/hpfs/huawei/yfb/cachehit-prof-20261226}"
 TA_SRC="${TA_SRC:-$(ls /hpfs/huawei/lzx/TA-dataset/100/*79dw4* 2>/dev/null | head -1)}"
+EXPECT_PG="${EXPECT_PG:-1}"  # 1=per-group ON (默认 T 组)；0=对照组 N/PG off
 PROFILE_INDEXES="${PROFILE_INDEXES:-600 1200 1800}"
 PROFILE_REQS="${PROFILE_REQS:-16}"
 PROFILE_MAX_TOKENS="${PROFILE_MAX_TOKENS:-512}"
@@ -64,7 +66,7 @@ dry() {
   echo "OUT=$OUT"
   echo "POD_TAG=$POD_TAG  W=$W"
   echo "P master=$(get_pm)  D nodes=$(get_dn | tr '\n' ' ')"
-  echo "indexes=$PROFILE_INDEXES reqs=$PROFILE_REQS max_tokens=$PROFILE_MAX_TOKENS steps=$PROFILE_STEPS ta_src=$TA_SRC"
+  echo "EXPECT_PG=$EXPECT_PG indexes=$PROFILE_INDEXES reqs=$PROFILE_REQS max_tokens=$PROFILE_MAX_TOKENS steps=$PROFILE_STEPS ta_src=$TA_SRC"
   echo "--- env check P master ---"; check_env "tele-4nodes-1m-pnode-yfb-${POD_TAG}-master-0"
   echo "--- env check D master ---"; check_env "tele-4nodes-1m-dnode-yfb-${POD_TAG}-master-0"
 }
@@ -85,7 +87,8 @@ ENV_P=$(check_env "tele-4nodes-1m-pnode-yfb-${POD_TAG}-master-0")
 ENV_D=$(check_env "tele-4nodes-1m-dnode-yfb-${POD_TAG}-master-0")
 echo "--- P env ---"; echo "$ENV_P"
 echo "--- D env ---"; echo "$ENV_D"
-echo "$ENV_P" | grep -q 'VLLM_PER_GROUP_KV_POOLS=1' || { echo "[ERR] P 没有 VLLM_PER_GROUP_KV_POOLS=1，当前不是 PG=1 服务" >&2; exit 1; }
+if [[ "$EXPECT_PG" == "1" ]]; then echo "$ENV_P" | grep -q 'VLLM_PER_GROUP_KV_POOLS=1' || { echo "[ERR] P 没有 VLLM_PER_GROUP_KV_POOLS=1，当前不是 PG=1 服务" >&2; exit 1; }
+else echo "$ENV_P" | grep -q 'VLLM_PER_GROUP_KV_POOLS=0' || { echo "[ERR] EXPECT_PG=0 但 P 没有 VLLM_PER_GROUP_KV_POOLS=0" >&2; exit 1; }; fi
 echo "$ENV_P" | grep -q 'VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1' || { echo "[ERR] P 没有 FUSE_SFA_DCP=1" >&2; exit 1; }
 if echo "$ENV_P $ENV_D" | grep -qE 'HCCL_DETERMINISTIC=strict|ASCEND_LAUNCH_BLOCKING=1'; then
   echo "[ERR] 引擎里还有确定性三件套（HCCL_DETERMINISTIC/ASCEND_LAUNCH_BLOCKING）——会扭曲性能；请先从 vllm.sh 去掉并重启 T 组后再跑" >&2; exit 1
@@ -141,7 +144,7 @@ PY
 sudo mkdir -p "$OUT"; sudo chmod 777 "$OUT"
 log "BEGIN indexes=[$PROFILE_INDEXES] reqs=$PROFILE_REQS max_tokens=$PROFILE_MAX_TOKENS steps=$PROFILE_STEPS"
 for idx in $PROFILE_INDEXES; do
-  for cond in miss hit; do
+  for cond in miss hit hit2; do
     leg="${cond}_${idx}"
     d="$OUT/$leg"
     sudo mkdir -p "$d"; sudo chmod 777 "$d"
