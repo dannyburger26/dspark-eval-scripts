@@ -340,6 +340,11 @@ trap finalize EXIT
 
 preflight
 
+if [[ "${DRY_RUN:-0}" == "1" ]]; then
+  log "DRY_RUN=1: preflight done, no replay started"
+  exit 0
+fi
+
 if [[ "$DO_E1" -eq 1 ]]; then
   log "================ E1: c=1, 300题 ================"
   run_pair "E1_c1_300" 1 300 1 standard
