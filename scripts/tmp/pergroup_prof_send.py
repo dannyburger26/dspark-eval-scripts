@@ -85,9 +85,11 @@ def main():
             "max_tokens": args.max_tokens,
             "seed": 1024,
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
         rec = {"i": i, "ok": False, "err": None, "first": None, "done": None,
-               "chunks": 0, "md5": None, "finish": None}
+               "chunks": 0, "md5": None, "finish": None,
+               "prompt_tokens": None, "cached_tokens": None, "completion_tokens": None}
         buf = []
         try:
             req = urllib.request.Request(
@@ -106,6 +108,12 @@ def main():
                     j = json.loads(data)
                 except Exception:
                     continue
+                usage = j.get("usage") or {}
+                if usage:
+                    rec["prompt_tokens"] = usage.get("prompt_tokens")
+                    rec["completion_tokens"] = usage.get("completion_tokens")
+                    ptd = usage.get("prompt_tokens_details") or {}
+                    rec["cached_tokens"] = ptd.get("cached_tokens")
                 ch = (j.get("choices") or [{}])[0]
                 delta = ch.get("delta") or {}
                 content = delta.get("content")
@@ -154,9 +162,15 @@ def main():
             say(f"REQ ? no-result")
             continue
         if r["ok"]:
+            tpot = None
+            if (r.get("completion_tokens") is not None and r["completion_tokens"] > 1
+                    and r.get("first") and r.get("done")):
+                tpot = (r["done"] - r["first"]) / (r["completion_tokens"] - 1)
             say(f"REQ {r['i']} OK finish={r['finish']} chunks={r['chunks']} "
                 f"chars={r.get('chars')} md5={r['md5']} "
-                f"first={r['first']-t_start:.1f}s done={r['done']-t_start:.1f}s")
+                f"first={r['first']-t_start:.1f}s done={r['done']-t_start:.1f}s "
+                f"prompt_tokens={r.get('prompt_tokens')} cached_tokens={r.get('cached_tokens')} "
+                f"completion_tokens={r.get('completion_tokens')} tpot_s={tpot if tpot is None else round(tpot, 4)}")
         else:
             say(f"REQ {r['i']} ERR {r['err']}")
     md5s = {r["md5"] for r in results if r and r["ok"]}
