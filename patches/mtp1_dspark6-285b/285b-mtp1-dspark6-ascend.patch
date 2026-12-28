@@ -1,0 +1,789 @@
+From d14c8bc037d15694736ce026e98c8a1e5699501d Mon Sep 17 00:00:00 2001
+From: dannyburgers <dannyburger@163.com>
+Date: Mon, 28 Dec 2026 11:34:54 +0800
+Subject: [PATCH] feat(spec-decode): add 285B serial MTP1 + DSpark hybrid
+
+Port the 29B MTP-first Markov chain idea onto the container-snapshot-20261218 MRV2 API. The hybrid keeps DSpark B7 logits, replaces d0 with the one-step MTP output and starts the Markov chain from MTP. Adds the nested MTP attn-group plumbing and CPU unit tests. Tree, dual-stream and AlignedGreedy are intentionally not ported yet.
+
+Signed-off-by: dannyburgers <dannyburger@163.com>
+---
+ .../spec_decode/test_mtp1_dspark6_hybrid.py   | 269 ++++++++++++
+ vllm_ascend/ascend_config.py                  |   3 +
+ vllm_ascend/worker/v2/model_runner.py         |  21 +-
+ vllm_ascend/worker/v2/spec_decode/__init__.py |   6 +
+ .../worker/v2/spec_decode/mtp1_dspark6.py     | 403 ++++++++++++++++++
+ 5 files changed, 700 insertions(+), 2 deletions(-)
+ create mode 100644 tests/ut/spec_decode/test_mtp1_dspark6_hybrid.py
+ create mode 100644 vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py
+
+diff --git a/tests/ut/spec_decode/test_mtp1_dspark6_hybrid.py b/tests/ut/spec_decode/test_mtp1_dspark6_hybrid.py
+new file mode 100644
+index 000000000..8229ee702
+--- /dev/null
++++ b/tests/ut/spec_decode/test_mtp1_dspark6_hybrid.py
+@@ -0,0 +1,269 @@
++# SPDX-License-Identifier: Apache-2.0
++"""CPU checks for the serial MTP1 + DSpark MRV2 hybrid (no NPU imports)."""
++
++from __future__ import annotations
++
++import ast
++from contextlib import nullcontext
++from pathlib import Path
++from types import SimpleNamespace as NS
++
++import pytest
++import torch
++
++_SOURCE = (
++    Path(__file__).resolve().parents[3]
++    / "vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py"
++)
++
++
++def _load_module():
++    nodes = [
++        node
++        for node in ast.parse(_SOURCE.read_text()).body
++        if isinstance(node, (ast.ClassDef, ast.FunctionDef))
++    ]
++    calls = []
++
++    class FakeSpeculativeConfig:
++        def __init__(self, **kwargs):
++            calls.append(kwargs)
++            self.method = kwargs.get("method")
++            self.num_speculative_tokens = kwargs.get("num_speculative_tokens")
++            draft = NS(get_vocab_size=lambda: 17)
++            self.draft_model_config = draft
++
++    class FakeDSpark:
++        def __init__(self, vllm_config, device):
++            self.vllm_config = vllm_config
++            self.device = device
++            self.draft_model_config = NS(
++                hf_config=NS(
++                    markov_head_type="vanilla",
++                    sample_from_anchor=True,
++                    architectures=["DSparkDraftModel"],
++                )
++            )
++            self.speculative_config = NS(
++                draft_sample_method="greedy",
++                num_speculative_tokens=7,
++                rejection_sample_method="standard",
++                enable_adaptive_verification=False,
++                draft_model_config=self.draft_model_config,
++                prefill_context_kv_only=False,
++            )
++            self.num_speculative_steps = 7
++            self.num_query_per_req = 7
++            self.sample_from_anchor = True
++            self.draft_logits = None
++            self._draft_topk = None
++            self.enable_adaptive_verification = False
++            self.draft_attn_layer_names = {"d"}
++            self.draft_kv_cache_group_ids = [1]
++
++        def _markov_step(self, prev, hidden, state):
++            return self.model.markov_embed(prev), None
++
++        def _sample_logits(self, logits, idx_map, sample_pos, step, bias=None):
++            self.sample_logit_calls.append(
++                (idx_map.clone(), sample_pos.clone(), step)
++            )
++            return self.model.map_draft_to_target(logits.argmax(-1))
++
++        def propose(self, *args, **kwargs):
++            self._ds_first = None if self._first is None else self._first.clone()
++            self.calls.append(("dspark", args, kwargs))
++            return torch.zeros(args[0].num_reqs, self.num_speculative_steps, dtype=torch.long)
++
++        def load_model(self, target_model):
++            raise AssertionError("not used by this CPU check")
++
++        def set_attn(self, *args, **kwargs):
++            raise AssertionError("not used by this CPU check")
++
++    class FakeMTP:
++        def __init__(self, vllm_config, device):
++            self.vllm_config = vllm_config
++            self.device = device
++            self.draft_attn_layer_names = {"m"}
++            self.hidden_states = torch.zeros(10, 8)
++
++        def propose(self, *args, **kwargs):
++            meta, slots = args[1], args[2]
++            # Keep only MTP-owned metadata/slots.
++            assert set(meta) == set(slots) == {"m"}
++            n = args[0].num_reqs
++            return torch.arange(n).view(n, 1) + 8
++
++        def load_model(self, target_model):
++            pass
++
++        def set_attn(self, *args, **kwargs):
++            pass
++
++        def update_max_model_len(self, value):
++            pass
++
++        def free_unused_weights(self, target_model):
++            pass
++
++        def prepare_propose(self, *args, **kwargs):
++            pass
++
++        def init_cudagraph_manager(self, mode):
++            pass
++
++    ns = {
++        "torch": torch,
++        "logger": NS(info=lambda *args: None),
++        "set_current_vllm_config": lambda *args, **kwargs: nullcontext(),
++        "SpeculativeConfig": FakeSpeculativeConfig,
++        "CUDAGraphMode": NS(NONE="none"),
++        "AscendDSparkSpeculator": FakeDSpark,
++        "AscendMTPSpeculator": FakeMTP,
++        "copy": __import__("copy").copy,
++    }
++    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(_SOURCE), "exec"), ns)
++    return ns, calls
++
++
++NS_MODULE, MTP_CONFIG_CALLS = _load_module()
++module = NS(**NS_MODULE)
++
++
++def test_make_mtp_config_does_not_mutate_outer_config():
++    outer = NS(
++        additional_config={"mtp1_dspark6": {"mtp": {"max_model_len": 8192}}, "enable_cpu_binding": True},
++        model_config=NS(get_vocab_size=lambda: 17),
++        parallel_config=NS(),
++    )
++    mtp = module.make_mtp_config(outer, {"max_model_len": 8192})
++    assert outer.additional_config["mtp1_dspark6"] == {"mtp": {"max_model_len": 8192}}
++    assert "mtp1_dspark6" not in mtp.additional_config
++    assert mtp.additional_config["enable_cpu_binding"] is True
++    call = MTP_CONFIG_CALLS[-1]
++    assert call["method"] == "mtp"
++    assert call["num_speculative_tokens"] == 1
++    assert call["target_model_config"] is outer.model_config
++    assert call["target_parallel_config"] is outer.parallel_config
++    with pytest.raises(ValueError, match="Only one native MTP token"):
++        module.make_mtp_config(outer, {"num_speculative_tokens": 2})
++
++
++def test_draft_groups_partition():
++    config = NS(kv_cache_groups=[NS(layer_names=["target", "m"]), NS(layer_names=["d", "d2"])])
++    assert module.draft_groups(config, {"d", "d2"}, {"m"}) == {"m": 0, "d": 1, "d2": 1}
++    with pytest.raises(ValueError, match="overlapping"):
++        module.draft_groups(config, {"m"}, {"m"})
++    with pytest.raises(ValueError, match="Missing"):
++        module.draft_groups(config, {"other"}, {"m"})
++
++
++class Head:
++    def __init__(self):
++        self.markov_inputs = []
++
++    def compute_draft_logits(self, hidden):
++        # [N, V], one row per query position.
++        return hidden
++
++    def markov_embed(self, prev):
++        self.markov_inputs.append(prev.clone())
++        return prev
++
++    def markov_bias(self, prev):
++        return 10.0 * torch.nn.functional.one_hot((prev + 1) % 13, 13)
++
++    def map_draft_to_target(self, ids):
++        return ids
++
++
++def make_obj(k=7):
++    cls = module.AscendMTP1DSpark6
++    obj = object.__new__(cls)
++    obj.model = Head()
++    obj.draft_tokens = torch.full((2, k), -1, dtype=torch.long)
++    obj.sample_indices = torch.arange(2 * k)
++    obj.sample_idx_mapping = torch.arange(2 * k, dtype=torch.long) + 100
++    obj.sample_pos = torch.arange(k, k + 2 * k)
++    obj.num_speculative_steps = k
++    obj.num_query_per_req = k
++    obj.draft_logits = None
++    obj._draft_topk = None
++    obj.use_confidence_head = False
++    obj._first = torch.tensor([8, 11])
++    obj._hidden = torch.nn.functional.one_hot(torch.arange(2 * k) % 13, 13).float()
++    obj.calls = []
++    obj.sample_logit_calls = []
++    obj._ds_first = None
++    return obj
++
++
++def test_sample_sequential_starts_chain_from_mtp_token():
++    obj = make_obj()
++    obj._sample_sequential(2, obj._hidden)
++    first = torch.tensor([8, 11])
++    assert torch.equal(obj.draft_tokens[:, 0], first)
++    prev = first
++    for i in range(1, 7):
++        logits = obj._hidden.view(2, 7, 13)[:, i]
++        expected = (logits + obj.model.markov_bias(prev)).argmax(-1)
++        assert torch.equal(obj.draft_tokens[:, i], expected)
++        assert torch.equal(obj.model.markov_inputs[i - 1], prev)
++        idx_map, sample_pos, step = obj.sample_logit_calls[i - 1]
++        assert step == i
++        assert torch.equal(idx_map, obj.sample_idx_mapping.view(2, 7)[:, i])
++        assert torch.equal(sample_pos, obj.sample_pos.view(2, 7)[:, i])
++        prev = expected
++
++
++def test_sample_sequential_missing_mtp_rejected():
++    obj = make_obj()
++    obj._first = None
++    with pytest.raises(RuntimeError, match="Missing MTP proposal"):
++        obj._sample_sequential(2, obj._hidden)
++
++
++def test_propose_runs_mtp_first_then_dspark_and_cleans_state():
++    cls = module.AscendMTP1DSpark6
++    obj = object.__new__(cls)
++    obj.model = None
++    obj.num_speculative_steps = 7
++    obj._reported = True
++    obj.mtp = NS(
++        propose=lambda *args, **kwargs: (
++            obj.calls.append(("mtp", args, kwargs)) or torch.tensor([[8], [11]])
++        ),
++        draft_attn_layer_names={"m"},
++        hidden_states=torch.zeros(10, 8),
++    )
++    obj.calls = []
++    # FakeDSpark.propose records the call and checks _first while it is live.
++    obj.vllm_config = None
++    input_batch = NS(num_reqs=2)
++    attn = {"m": object(), "d": object()}
++    slots = {"m": torch.zeros(2), "d": torch.ones(2)}
++    hidden = torch.zeros(2, 8)
++    aux = [torch.zeros(2, 8)]
++    obj.propose(
++        input_batch,
++        attn,
++        slots,
++        hidden,
++        aux,
++        torch.zeros(2, dtype=torch.int32),
++        torch.zeros(2, dtype=torch.int32),
++        torch.zeros(2, dtype=torch.int64),
++        torch.zeros(2, dtype=torch.int64),
++        torch.zeros(2),
++        torch.zeros(2, dtype=torch.int64),
++    )
++    assert [c[0] for c in obj.calls] == ["mtp", "dspark"]
++    mtp_args = obj.calls[0][1]
++    assert set(mtp_args[1]) == {"m"} and set(mtp_args[2]) == {"m"}
++    assert mtp_args[1]["m"] is not attn["m"]
++    assert mtp_args[2]["m"] is slots["m"]
++    assert obj.calls[0][2]["num_speculative_tokens"] == 1
++    assert obj.calls[1][1][1] is attn and obj.calls[1][1][2] is slots
++    assert obj._ds_first is not None and torch.equal(obj._ds_first, torch.tensor([8, 11]))
++    assert obj._first is None
+diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
+index 29f2ec8ca..09e8e7a2b 100644
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -2348,6 +2348,9 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
+         # Consumed in derive_and_validate as the SP MoE switch. Not an
+         # AscendConfig field, so strip it before extra="forbid" validation.
+         "enable_flashcomm1",
++        # Consumed by the speculator factory / hybrid implementation, not an
++        # AscendConfig field. Keep the user's dict intact for init_speculator.
++        "mtp1_dspark6",
+         # injected fields (factory passes explicitly; a copy in additional_config would conflict)
+         "scheduler_config",
+         "sparse_kv_offload_config",
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index 56398659a..95d7005e3 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -580,6 +580,9 @@ class NPUModelRunner(GPUModelRunner):
+         # Draft attention has its own graph dispatch. Only target layers may
+         # restrict target batches containing decode-like PD prompt tails.
+         draft_layer_names = getattr(self.speculator, "draft_attn_layer_names", ())
++        draft_layer_names = set(draft_layer_names) | set(
++            getattr(self.speculator, "extra_draft_attn_layer_names", ())
++        )
+         return any(
+             any(layer_name not in draft_layer_names for layer_name in group.layer_names)
+             and getattr(group.get_metadata_builder(0), "flashmla_state", None) is not None
+@@ -636,7 +639,11 @@ class NPUModelRunner(GPUModelRunner):
+             max_metadata_reqs = (
+                 self.pcp_manager.input_buffers.max_num_reqs if self.pcp_manager is not None else self.max_num_reqs
+             ) + 1
+-            metadata_groups = [*self.attn_groups, *getattr(self.speculator, "attn_groups", [])]
++            metadata_groups = [
++                *self.attn_groups,
++                *getattr(self.speculator, "attn_groups", []),
++                *getattr(self.speculator, "extra_attn_groups", []),
++            ]
+             initialize_kernel_block_table_buffers(
+                 (group for groups in metadata_groups for group in groups),
+                 max_metadata_reqs,
+@@ -715,6 +722,9 @@ class NPUModelRunner(GPUModelRunner):
+         # Only target-model layers determine whether FIA is in use. This flag
+         # is used for adaptive verification handling.
+         draft_layer_names: set[str] = getattr(self.speculator, "draft_attn_layer_names", set())
++        draft_layer_names = set(draft_layer_names) | set(
++            getattr(self.speculator, "extra_draft_attn_layer_names", ())
++        )
+         # The speculator owns separate builders and graph buffers for these
+         # layers. Building them with target lengths submits unused schedules.
+         if draft_layer_names:
+@@ -1604,7 +1614,14 @@ class NPUModelRunner(GPUModelRunner):
+         if callable(initialize_cpu_lengths):
+             initialize_cpu_lengths(self)
+ 
+-        draft_backends = [group.backend for groups in getattr(self.speculator, "attn_groups", []) for group in groups]
++        draft_backends = [
++            group.backend
++            for groups in [
++                *getattr(self.speculator, "attn_groups", []),
++                *getattr(self.speculator, "extra_attn_groups", []),
++            ]
++            for group in groups
++        ]
+         # FA3 consumes corrected device lengths. The full class name distinguishes
+         # it from fa_v1 without importing the optional FA3 package.
+         self._skip_fa3_cpu_length_sync = bool(draft_backends) and all(
+diff --git a/vllm_ascend/worker/v2/spec_decode/__init__.py b/vllm_ascend/worker/v2/spec_decode/__init__.py
+index 8a10f5dc9..7cd3f6474 100644
+--- a/vllm_ascend/worker/v2/spec_decode/__init__.py
++++ b/vllm_ascend/worker/v2/spec_decode/__init__.py
+@@ -83,6 +83,12 @@ def init_speculator(
+         vllm_config = copy.copy(vllm_config)
+         vllm_config.compilation_config = copy.copy(vllm_config.compilation_config)
+         vllm_config.compilation_config.mode = CompilationMode.NONE
++    if "mtp1_dspark6" in (vllm_config.additional_config or {}):
++        if not speculative_config.use_dspark():
++            raise ValueError("mtp1_dspark6 requires method=dspark")
++        from .mtp1_dspark6 import AscendMTP1DSpark6
++
++        return AscendMTP1DSpark6(vllm_config, device)
+ 
+     speculator_config = speculative_config.speculator_config
+     qualname = speculator_config.speculator_class
+diff --git a/vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py b/vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py
+new file mode 100644
+index 000000000..33b4b8f2a
+--- /dev/null
++++ b/vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py
+@@ -0,0 +1,403 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Opt-in Ascend MRV2 serial MTP1 + DSpark hybrid drafting (285B port)."""
++
++from copy import copy
++
++import torch
++from vllm.config import SpeculativeConfig, set_current_vllm_config
++from vllm.config.compilation import CUDAGraphMode
++from vllm.logger import logger
++
++from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
++    uses_sfa_dspark_kv_transfer,
++)
++from .dspark.speculator import AscendDSparkSpeculator
++from .mtp.speculator import AscendMTPSpeculator
++
++# deepseek_v32 maps to DeepseekV32MTPModel in the container's vLLM, while the
++# older Xing4 mapping used DeepSeekMTPModel. Both names resolve to the same
++# AscendDeepSeekMTP implementation (vllm_ascend.models.deepseek_mtp).
++_MTP_ARCHITECTURES = frozenset({"DeepSeekMTPModel", "DeepseekV32MTPModel"})
++
++
++def make_mtp_config(config, options):
++    """Build a private one-step native MTP config sharing the worker's registry.
++
++    The outer speculative config stays untouched: the scheduler keeps its
++    DSpark K-token budget, while the sidecar speculator proposes exactly one
++    MTP token per step.
++    """
++    spec = dict(options)
++    spec.setdefault("method", "mtp")
++    spec.setdefault("num_speculative_tokens", 1)
++    if spec["method"] != "mtp" or spec["num_speculative_tokens"] != 1:
++        raise ValueError("Only one native MTP token is supported")
++    if spec.get("draft_sample_method", "greedy") != "greedy":
++        raise ValueError("MTP must use greedy proposals")
++    mtp = copy(config)
++    mtp.additional_config = dict(config.additional_config or {})
++    mtp.additional_config.pop("mtp1_dspark6", None)
++    mtp.additional_config.pop("enable_tree_mtp_dspark", None)
++    mtp.speculative_config = SpeculativeConfig(
++        target_model_config=config.model_config,
++        target_parallel_config=config.parallel_config,
++        **spec,
++    )
++    native = mtp.speculative_config
++    if native.method != "mtp" or native.num_speculative_tokens != 1:
++        raise ValueError("The installed backend did not select native one-step MTP")
++    if native.draft_model_config.get_vocab_size() != config.model_config.get_vocab_size():
++        raise ValueError("MTP and target vocabularies must match")
++    return mtp
++
++
++def draft_groups(kv_cache_config, ds, mtp):
++    """Map draft attention layers to their KV cache group ids."""
++    if not ds or not mtp or ds & mtp:
++        raise ValueError("Missing or overlapping draft attention layers")
++    groups = {}
++    for gid, group in enumerate(kv_cache_config.kv_cache_groups):
++        for name in group.layer_names:
++            if name in ds or name in mtp:
++                if name in groups:
++                    raise ValueError(f"Duplicate KV group for {name}")
++                groups[name] = gid
++    missing = (ds | mtp) - groups.keys()
++    if missing:
++        raise ValueError(f"Missing draft KV layers: {missing}")
++    return groups
++
++
++class AscendMTP1DSpark6(AscendDSparkSpeculator):
++    """MTP proposes d0; DSpark keeps its B7 logits and Markov chain d1..dK.
++
++    This first 285B port is deliberately serial and eager-only. The optional
++    29B tree/dual-stream/aligned-greedy paths are not ported yet.
++    """
++
++    _speculator_name = "MTP1+DSpark6"
++
++    def __init__(self, vllm_config, device):
++        opts = vllm_config.additional_config.get("mtp1_dspark6")
++        if not isinstance(opts, dict):
++            raise ValueError("additional_config.mtp1_dspark6 must be a JSON object")
++        opts = dict(opts)
++        parallel_flag = opts.pop("enable_parallel_draft", False)
++        if parallel_flag:
++            raise NotImplementedError("enable_parallel_draft is not ported to the 285B container yet")
++        if opts.pop("trace", None) is not None:
++            raise NotImplementedError("MTP/DSpark trace is not ported to the 285B container yet")
++        if opts.pop("enable_tree_mtp_dspark", None):
++            raise NotImplementedError("MTP/DSpark tree drafting is not ported to the 285B container yet")
++        if vllm_config.additional_config.get("enable_tree_mtp_dspark"):
++            raise NotImplementedError("enable_tree_mtp_dspark is not supported by this port")
++        mtp_opts = opts.pop("mtp", {})
++        if not isinstance(mtp_opts, dict):
++            raise ValueError("mtp1_dspark6.mtp must be a JSON object")
++        if opts:
++            raise ValueError(f"Unknown mtp1_dspark6 keys: {sorted(opts)}")
++
++        parallel = vllm_config.parallel_config
++        if parallel.pipeline_parallel_size != 1:
++            raise ValueError("MTP1+DSpark6 requires PP=1")
++        if parallel.prefill_context_parallel_size != 1:
++            raise ValueError("MTP1+DSpark6 requires prefill CP=1")
++        if parallel.enable_eplb:
++            raise ValueError("Disable EPLB for MTP1+DSpark6 hybrid drafting")
++        if vllm_config.kv_transfer_config is not None:
++            # The Mooncake PD path transfers every allocated KV group. The
++            # SFA RD2H DSpark path only loads/transfers the single DSpark
++            # drafter and has asymmetric P-side ownership, so it is not ported.
++            if uses_sfa_dspark_kv_transfer(vllm_config):
++                raise NotImplementedError("SFA RD2H DSpark PD is not supported by the hybrid port yet")
++
++        super().__init__(vllm_config, device)
++
++        self._first = None
++        self._reported = False
++        hf = self.draft_model_config.hf_config
++        if (
++            self.speculative_config.draft_sample_method != "greedy"
++            or self.num_speculative_steps < 1
++            or self.draft_logits is not None
++            or getattr(hf, "markov_head_type", "vanilla") != "vanilla"
++        ):
++            raise ValueError("Expected greedy DSpark with positive candidate count, vanilla Markov")
++        if not self.sample_from_anchor:
++            raise ValueError("MTP1+DSpark6 requires anchor-first DSpark (sample_from_anchor=true)")
++        if self.num_query_per_req != self.num_speculative_steps:
++            raise ValueError("MTP1+DSpark6 expects anchor-first one-query-per-candidate layout")
++        if getattr(self, "_draft_topk", None) is not None:
++            raise ValueError("dspark_draft_topk is not supported by MTP1+DSpark6")
++        if self.enable_adaptive_verification:
++            raise ValueError("Adaptive verification is not supported by MTP1+DSpark6 yet")
++
++        self.mtp_config = make_mtp_config(vllm_config, mtp_opts)
++        mtp_hf = self.mtp_config.speculative_config.draft_model_config.hf_config
++        architectures = list(getattr(mtp_hf, "architectures", ()) or ())
++        if len(architectures) != 1 or architectures[0] not in _MTP_ARCHITECTURES:
++            raise ValueError(f"Expected a native single-step MTP architecture, got {architectures}")
++        n_predict = getattr(mtp_hf, "n_predict", None)
++        if n_predict is None:
++            n_predict = getattr(mtp_hf, "num_nextn_predict_layers", None)
++        if n_predict != 1:
++            raise ValueError(f"Expected one native MTP layer, got n_predict={n_predict}")
++
++        with set_current_vllm_config(self.mtp_config):
++            self.mtp = AscendMTPSpeculator(self.mtp_config, device)
++        logger.info(
++            "MTP1+DSpark6 configured: target=%s mtp=%s k=%d",
++            type(vllm_config.model_config.hf_config).__name__,
++            architectures[0],
++            self.num_speculative_steps,
++        )
++
++    @property
++    def extra_attn_groups(self):
++        """Attention groups owned by the nested MTP sidecar speculator."""
++        return getattr(getattr(self, "mtp", None), "attn_groups", [])
++
++    @property
++    def extra_draft_attn_layer_names(self):
++        return set(getattr(getattr(self, "mtp", None), "draft_attn_layer_names", set()))
++
++    def _try_enable_sharded_sequential_sampling(self) -> None:
++        # The hybrid chain is run by our own sequential override below.
++        self._sharded_sequential_comm = None
++
++    def load_model(self, target_model):
++        registry = self.vllm_config.compilation_config.static_forward_context
++        original = dict(registry)
++        super().load_model(target_model)
++        ds = set(self.draft_attn_layer_names)
++        ds_layers = {name: registry[name] for name in ds}
++
++        self.mtp.update_stream = getattr(self, "update_stream", None)
++        with set_current_vllm_config(self.mtp_config):
++            self.mtp.load_model(target_model)
++        mtp = set(self.mtp.draft_attn_layer_names)
++
++        if any(registry.get(name) is not layer for name, layer in (original | ds_layers).items()):
++            raise RuntimeError("Hybrid registration replaced an existing layer")
++        if not ds or not mtp or ds & mtp:
++            raise RuntimeError(f"Expected independent attention layers, DSpark={ds}, MTP={mtp}")
++        if hasattr(self.model, "get_draft_kv_cache_layer_names"):
++            model_ds = set(self.model.get_draft_kv_cache_layer_names())
++            if ds != model_ds:
++                raise RuntimeError(f"DSpark layer registration mismatch: {ds} != {model_ds}")
++        if getattr(self, "use_confidence_head", False):
++            raise ValueError("DSpark confidence head is not supported by MTP1+DSpark6 yet")
++        if hasattr(self.model, "sample_sequential") or hasattr(self.model, "sample_markov_chain"):
++            raise NotImplementedError("Model-owned DSpark sequential sampling is not supported by MTP1+DSpark6")
++        if getattr(self.model, "has_recurrent_markov_head", False):
++            raise NotImplementedError("Recurrent DSpark Markov heads are not supported by MTP1+DSpark6")
++        logger.info("Hybrid registration mtp=%s dspark=%s", sorted(mtp), sorted(ds))
++        logger.info(
++            "MTP1+DSpark6 loaded. MTP=%s layers=%s DSpark=%s layers=%s",
++            type(self.mtp.model).__name__,
++            sorted(mtp),
++            type(self.model).__name__,
++            sorted(ds),
++        )
++
++    def set_attn(
++        self,
++        model_state,
++        kv_cache_config,
++        block_tables,
++        target_input_buffers,
++        target_attn_groups,
++        kernel_block_sizes=None,
++    ):
++        ds, mtp = set(self.draft_attn_layer_names), set(self.mtp.draft_attn_layer_names)
++        self.cache_groups = draft_groups(kv_cache_config, ds, mtp)
++        # The scheduler owns block allocation, rollback and reclamation. Keep
++        # DSpark on a private slot-mapping buffer so its query layout cannot
++        # overwrite target or MTP slots. MTP keeps the live scheduler tables.
++        query_tables = copy(block_tables)
++        query_tables.slot_mappings = torch.full_like(block_tables.slot_mappings, -1)
++        extra = {} if kernel_block_sizes is None else {"kernel_block_sizes": kernel_block_sizes}
++        super().set_attn(
++            model_state,
++            kv_cache_config,
++            query_tables,
++            target_input_buffers,
++            target_attn_groups,
++            **extra,
++        )
++        with set_current_vllm_config(self.mtp_config):
++            self.mtp.set_attn(
++                model_state,
++                kv_cache_config,
++                block_tables,
++                target_input_buffers,
++                target_attn_groups,
++                **extra,
++            )
++        if set(self.draft_kv_cache_group_ids) != {self.cache_groups[name] for name in ds}:
++            raise RuntimeError("DSpark KV group routing mismatch")
++        if set(self.mtp.draft_kv_cache_group_ids) != {self.cache_groups[name] for name in mtp}:
++            raise RuntimeError("MTP KV group routing mismatch")
++        logger.info("Hybrid KV groups: %s", self.cache_groups)
++
++    def update_max_model_len(self, max_model_len):
++        super().update_max_model_len(max_model_len)
++        if hasattr(self, "mtp"):
++            self.mtp.update_max_model_len(max_model_len)
++
++    def free_unused_weights(self, target_model):
++        super().free_unused_weights(target_model)
++        if hasattr(self, "mtp"):
++            self.mtp.free_unused_weights(target_model)
++
++    def prepare_propose(self, input_batch, num_sampled, num_rejected, sampler):
++        super().prepare_propose(input_batch, num_sampled, num_rejected, sampler)
++        if hasattr(self, "mtp"):
++            self.mtp.prepare_propose(input_batch, num_sampled, num_rejected, sampler)
++
++    def init_cudagraph_manager(self, cudagraph_mode):
++        if cudagraph_mode != CUDAGraphMode.NONE:
++            raise ValueError("MTP1+DSpark6 requires cudagraph_mode=NONE")
++        super().init_cudagraph_manager(cudagraph_mode)
++        if hasattr(self, "mtp"):
++            self.mtp.update_stream = getattr(self, "update_stream", None)
++            self.mtp.init_cudagraph_manager(cudagraph_mode)
++
++    @torch.inference_mode()
++    def propose(
++        self,
++        input_batch,
++        attn_metadata,
++        slot_mappings,
++        last_hidden_states,
++        aux_hidden_states,
++        num_sampled,
++        num_rejected,
++        last_sampled,
++        next_prefill_tokens,
++        temperature,
++        seeds,
++        dp_sync_state=None,
++        dummy_run=False,
++        skip_attn_for_dummy_run=False,
++        mm_inputs=None,
++        is_profile=False,
++        num_speculative_tokens=None,
++    ):
++        if not aux_hidden_states:
++            raise RuntimeError("Missing DSpark auxiliary target states")
++        if last_hidden_states.shape[-1] != self.mtp.hidden_states.shape[-1]:
++            raise RuntimeError(
++                f"Target returned width {last_hidden_states.shape[-1]}, MTP expects "
++                f"{self.mtp.hidden_states.shape[-1]}"
++            )
++        if not (dummy_run or is_profile) and attn_metadata is not None:
++            missing = self.mtp.draft_attn_layer_names.difference(attn_metadata)
++            if missing:
++                raise RuntimeError(f"Missing MTP attention metadata for {missing}")
++        names = self.mtp.draft_attn_layer_names
++        metadata = (
++            None
++            if attn_metadata is None
++            else {name: copy(value) for name, value in attn_metadata.items() if name in names}
++        )
++        slots = (
++            None
++            if slot_mappings is None
++            else {name: value for name, value in slot_mappings.items() if name in names}
++        )
++        if not (dummy_run or is_profile) and (not metadata or not slots or names.difference(slots)):
++            raise RuntimeError("Missing MTP metadata or KV slots")
++
++        self._first = None
++        try:
++            # Always run the one MTP step: even when the outer scheduler asks
++            # for zero drafts this updates the sidecar's draft KV (the same
++            # reason DSpark still stores its context KV in that case).
++            first = self.mtp.propose(
++                input_batch,
++                metadata,
++                slots,
++                last_hidden_states,
++                None,
++                num_sampled,
++                num_rejected,
++                last_sampled,
++                next_prefill_tokens,
++                temperature,
++                seeds,
++                dp_sync_state=dp_sync_state,
++                dummy_run=dummy_run,
++                skip_attn_for_dummy_run=skip_attn_for_dummy_run,
++                mm_inputs=mm_inputs,
++                is_profile=is_profile,
++                num_speculative_tokens=1,
++            )
++            if first.shape != (input_batch.num_reqs, 1):
++                raise RuntimeError(f"Expected one MTP token per request, got {first.shape}")
++            self._first = first[:, 0]
++            result = super().propose(
++                input_batch,
++                attn_metadata,
++                slot_mappings,
++                last_hidden_states,
++                aux_hidden_states,
++                num_sampled,
++                num_rejected,
++                last_sampled,
++                next_prefill_tokens,
++                temperature,
++                seeds,
++                dp_sync_state=dp_sync_state,
++                dummy_run=dummy_run,
++                skip_attn_for_dummy_run=skip_attn_for_dummy_run,
++                mm_inputs=mm_inputs,
++                is_profile=is_profile,
++                num_speculative_tokens=num_speculative_tokens,
++            )
++            if not self._reported and not (dummy_run or is_profile):
++                logger.info(
++                    "MTP1+DSpark6 active. target width=%d aux_count=%d candidates=%s",
++                    last_hidden_states.shape[-1],
++                    len(aux_hidden_states),
++                    tuple(result.shape),
++                )
++                self._reported = True
++            return result
++        finally:
++            self._first = None
++
++    def _sample_sequential(self, num_reqs, head_hidden):
++        if self._first is None:
++            raise RuntimeError("Missing MTP proposal")
++        if num_reqs == 0:
++            return
++        if self.draft_logits is not None or self._draft_topk is not None:
++            raise NotImplementedError("MTP1+DSpark6 requires greedy dense Markov drafting")
++        if self.use_confidence_head:
++            raise NotImplementedError("MTP1+DSpark6 does not support DSpark confidence heads")
++        k = self.num_speculative_steps
++        sample_hidden = head_hidden[self.sample_indices[: num_reqs * k]]
++        base_logits = self.model.compute_draft_logits(sample_hidden).view(num_reqs, k, -1)
++        # Keep DSpark's query and LM-head computation. Only position 0 is
++        # replaced by the MTP token; the remaining Markov chain starts from it.
++        self.draft_tokens[:num_reqs, 0] = self._first[:num_reqs]
++        if k > 1:
++            hidden_steps = sample_hidden.view(num_reqs, k, -1)
++            idx_map = self.sample_idx_mapping[: num_reqs * k].view(num_reqs, k)
++            sample_pos = self.sample_pos[: num_reqs * k].view(num_reqs, k)
++            prev = self._first[:num_reqs]
++            state = None
++            for i in range(1, k):
++                markov_embed, state = self._markov_step(prev, hidden_steps[:, i], state)
++                bias = self.model.markov_bias(markov_embed)
++                logits_i = base_logits[:, i] + bias
++                if hasattr(self.model, "apply_output_logit_transform"):
++                    logits_i = self.model.apply_output_logit_transform(logits_i)
++                # `i` is the original 0-based draft position (0 is the MTP
++                # token), so pass it to _sample_logits unchanged like upstream.
++                sampled_i = self._sample_logits(
++                    logits_i, idx_map[:, i], sample_pos[:, i], i
++                )
++                self.draft_tokens[:num_reqs, i] = sampled_i
++                prev = sampled_i
+-- 
+2.50.1 (Apple Git-155)
+

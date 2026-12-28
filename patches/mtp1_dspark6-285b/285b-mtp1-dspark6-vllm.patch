@@ -1,0 +1,28 @@
+From 322911260f79df50db59674524d1dddd462fd6af Mon Sep 17 00:00:00 2001
+From: dannyburgers <dannyburger@163.com>
+Date: Mon, 28 Dec 2026 21:08:09 +0800
+Subject: [PATCH] feat(spec-decode): reserve MTP layer index for Qwen3 DSpark
+ hybrid
+
+Signed-off-by: dannyburgers <dannyburger@163.com>
+---
+ vllm/model_executor/models/qwen3_dspark.py | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/vllm/model_executor/models/qwen3_dspark.py b/vllm/model_executor/models/qwen3_dspark.py
+index 8ce33f780a..142cbfafc7 100644
+--- a/vllm/model_executor/models/qwen3_dspark.py
++++ b/vllm/model_executor/models/qwen3_dspark.py
+@@ -245,6 +245,9 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
+         if getattr(self.config, "draft_vocab_size", None) is None:
+             self.config.draft_vocab_size = getattr(self.config, "vocab_size", None)
+         target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
++        # Reserve the native MTP layer index without changing local weight keys.
++        if "mtp1_dspark6" in (vllm_config.additional_config or {}):
++            target_layer_num += 1
+         self.model = self.model_cls(
+             vllm_config=vllm_config,
+             prefix=maybe_prefix(prefix, "model"),
+-- 
+2.50.1 (Apple Git-155)
+
