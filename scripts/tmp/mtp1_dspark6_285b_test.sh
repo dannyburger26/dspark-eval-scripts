@@ -7,7 +7,9 @@
 #   bash scripts/tmp/mtp1_dspark6_285b_test.sh replay <tag> <limit> <conc> <temp> <max_tokens>
 #   bash scripts/tmp/mtp1_dspark6_285b_test.sh stop
 #   bash scripts/tmp/mtp1_dspark6_285b_test.sh status
-#   POD=<pod> 可覆盖目标 pod（默认 pergroup-ttft-master-0）
+#   bash scripts/tmp/mtp1_dspark6_285b_test.sh preflight
+#   bash scripts/tmp/mtp1_dspark6_285b_test.sh compare <tag1> <tag2>
+#   POD=<pod> 可覆盖目标 pod（默认 tele-4nodes-1m-pnode-yfb-pergroup-ttft-master-0）
 # 默认：POD=pergroup-ttft-master-0；DIR=/hpfs/huawei/yfb/mtp1-dspark6-285b
 # 代码基线：vllm-ascend 006059699（容器出厂）+ patches/mtp1_dspark6-285b/ascend patch；
 #           vllm 0d296ae037（容器出厂）+ patches/mtp1_dspark6-285b/vllm patch。
@@ -38,13 +40,19 @@ log() { echo "[$(date '+%F %T')] $*"; }
 mkdir -p "$DIR" "$DIR/logs" "$DIR/runs"
 
 stop_engine() {
-  KX bash -c 'for pat in "vllm serve" "EngineCore" "DPCoordinator" multiproc "VLLM::"; do ps -eo pid,args | grep "$pat" | grep -v grep | awk "{print \$1}" | xargs -r kill 2>/dev/null; done' >/dev/null 2>&1
+  local pid
+  pid="$(KX bash -c "cat '$DIR/engine.pid' 2>/dev/null" 2>/dev/null | tr -d '\r\n' || true)"
+  if [[ "$pid" =~ ^[0-9]+$ ]]; then
+    KX bash -c "if [ -r /proc/$pid/cmdline ] && tr '\0' ' ' < /proc/$pid/cmdline | grep -q 'vllm serve'; then kill -TERM $pid; echo TERM_SENT_$pid; else echo STALE_PID_$pid; fi" 2>&1 | tail -1
+  else
+    log "[warn] no valid $DIR/engine.pid; only reporting residual engines (not killing)"
+  fi
   for i in $(seq 1 60); do
     n=$(KX bash -c 'npu-smi info 2>/dev/null | grep -c VLLMWorker || true' 2>/dev/null | tr -d '\r')
     [[ "${n:-1}" == "0" ]] && { log "NPU clean"; return 0; }
     sleep 10
   done
-  log "[warn] NPU not clean after 600s (VLLMWorker=${n:-?})"
+  log "[warn] NPU not clean after 600s; report only:"; KX bash -c 'ps -eo pid,args | grep -E "vllm serve|EngineCore|DPCoordinator|VLLM::" | grep -v grep | head -10' 2>&1 | head -12
   return 1
 }
 
@@ -102,6 +110,79 @@ wait_ready() {
 }
 
 case "$cmd" in
+  preflight)
+    python3 - "$WEIGHTS" "$DRAFT" "$PATCH_DIR" <<'PY'
+import json
+import os
+import sys
+
+w, d, pdir = sys.argv[1:4]
+dc = json.load(open(os.path.join(d, "config.json"), encoding="utf-8"))
+tc = json.load(open(os.path.join(w, "config.json"), encoding="utf-8"))
+inner = dc.get("transformer_layer_config", {})
+checks = []
+
+
+def add(name, ok, detail=""):
+    checks.append((name, bool(ok), detail))
+
+
+add("target model_type=deepseek_v32", tc.get("model_type") == "deepseek_v32", str(tc.get("model_type")))
+add("target num_hidden_layers=45", tc.get("num_hidden_layers") == 45, str(tc.get("num_hidden_layers")))
+add("target num_nextn_predict_layers=1", tc.get("num_nextn_predict_layers") == 1, str(tc.get("num_nextn_predict_layers")))
+add("draft block_size=7", dc.get("block_size") == 7, str(dc.get("block_size")))
+add("draft sample_from_anchor=true", dc.get("sample_from_anchor") is True, str(dc.get("sample_from_anchor")))
+add("draft markov_head_type=vanilla", dc.get("markov_head_type") == "vanilla", str(dc.get("markov_head_type")))
+add("draft has no dspark_draft_topk", dc.get("dspark_draft_topk") is None, str(dc.get("dspark_draft_topk")))
+add(
+    "draft_vocab_size == target vocab",
+    dc.get("draft_vocab_size") == tc.get("vocab_size"),
+    f"{dc.get('draft_vocab_size')} vs {tc.get('vocab_size')}",
+)
+add("draft Qwen3DSparkModel GQA", inner.get("model_type") == "qwen3" and inner.get("num_key_value_heads") == 16, str(inner.get("model_type")))
+add("draft 5 layers SWA 4096", inner.get("num_hidden_layers") == 5 and inner.get("sliding_window") == 4096, str(inner.get("num_hidden_layers")))
+add("draft enable_confidence_head=true (adaptive off)", dc.get("enable_confidence_head") is True, str(dc.get("enable_confidence_head")))
+for name, ok, detail in checks:
+    print(("PASS" if ok else "FAIL"), name, detail)
+for fname in ("285b-mtp1-dspark6-ascend.patch", "285b-mtp1-dspark6-vllm.patch"):
+    path = os.path.join(pdir, fname)
+    ok = os.path.isfile(path) and os.path.getsize(path) > 0
+    checks.append((f"patch {fname}", ok, path))
+    print(("PASS" if ok else "FAIL"), f"patch {fname}", path)
+sys.exit(0 if all(ok for _, ok, _ in checks) else 1)
+PY
+    ;;
+  compare)
+    t1="${1:?tag1}"; t2="${2:?tag2}"
+    python3 - "$DIR/logs/replay_${t1}.log" "$DIR/logs/replay_${t2}.log" "$t1" "$t2" <<'PY'
+import re
+import sys
+
+p1, p2, t1, t2 = sys.argv[1:5]
+
+
+def parse(path):
+    txt = open(path, encoding="utf-8", errors="replace").read()
+    m = re.search(r"Δaccepted\s+(\d+)\s+Δdrafts\s+(\d+)\s+→\s+AL\s+=\s+([\d.]+)", txt)
+    pm = re.search(r"per-position:\s*([^\n]+)", txt)
+    if not m:
+        raise SystemExit(f"[ERR] no AL line in {path}")
+    return {
+        "accepted": int(m.group(1)),
+        "drafts": int(m.group(2)),
+        "AL": m.group(3),
+        "pos": pm.group(1).strip() if pm else "",
+    }
+
+
+a, b = parse(p1), parse(p2)
+print(f"{t1}: accepted={a['accepted']} drafts={a['drafts']} AL={a['AL']} pos={a['pos']}")
+print(f"{t2}: accepted={b['accepted']} drafts={b['drafts']} AL={b['AL']} pos={b['pos']}")
+ok = all(a[k] == b[k] for k in ("accepted", "drafts", "AL", "pos"))
+print(("PASS identical" if ok else "DIFF — not deterministic or not identical config"))
+sys.exit(0 if ok else 1)
+PY
+    ;;
   deploy)
     log "deploy patch -> pod=$POD"
     KX bash -lc "set -e; export http_proxy=$PROXY https_proxy=$PROXY; cd /vllm-workspace/vllm-ascend && git fetch https://github.com/dannyburger26/vllm-ascend.git sfa-dcp-only >/dev/null 2>&1 || true; git checkout -f $VA_SHA >/dev/null 2>&1; rm -f vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py tests/ut/spec_decode/test_mtp1_dspark6_hybrid.py; git apply --check $PATCH_DIR/285b-mtp1-dspark6-ascend.patch && git apply $PATCH_DIR/285b-mtp1-dspark6-ascend.patch; cd /vllm-workspace/vllm && git fetch https://github.com/dannyburger26/vllm.git dspark-merged-20261222 >/dev/null 2>&1 || true; git checkout -f $VL_SHA >/dev/null 2>&1; git apply --check $PATCH_DIR/285b-mtp1-dspark6-vllm.patch && git apply $PATCH_DIR/285b-mtp1-dspark6-vllm.patch; printf 'ascend='; git -C /vllm-workspace/vllm-ascend log --oneline -1; git -C /vllm-workspace/vllm-ascend diff --stat | tail -3; printf 'vllm='; git -C /vllm-workspace/vllm log --oneline -1; git -C /vllm-workspace/vllm diff --stat | tail -2" 2>&1 | tee "$DIR/logs/deploy.log"
@@ -109,7 +190,7 @@ case "$cmd" in
   start)
     arm="${1:?base|hybrid}"; profile="${2:-strict}"; shift 2 || true
     log "start arm=$arm profile=$profile pod=$POD"
-    stop_engine || true
+    stop_engine || { log "[ERR] cannot stop existing engine; abort"; exit 1; }
     write_engine_script "$arm" "$profile"
     KX bash "$DIR/engine_start.sh" || { log "[ERR] launch failed"; exit 1; }
     log "launched; log -> $DIR/logs/engine_${arm}_${profile}.log"

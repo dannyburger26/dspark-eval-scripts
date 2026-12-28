@@ -1,27 +1,21 @@
-From d14c8bc037d15694736ce026e98c8a1e5699501d Mon Sep 17 00:00:00 2001
-From: dannyburgers <dannyburger@163.com>
-Date: Mon, 28 Dec 2026 11:34:54 +0800
-Subject: [PATCH] feat(spec-decode): add 285B serial MTP1 + DSpark hybrid
-
-Port the 29B MTP-first Markov chain idea onto the container-snapshot-20261218 MRV2 API. The hybrid keeps DSpark B7 logits, replaces d0 with the one-step MTP output and starts the Markov chain from MTP. Adds the nested MTP attn-group plumbing and CPU unit tests. Tree, dual-stream and AlignedGreedy are intentionally not ported yet.
-
-Signed-off-by: dannyburgers <dannyburger@163.com>
----
- .../spec_decode/test_mtp1_dspark6_hybrid.py   | 269 ++++++++++++
- vllm_ascend/ascend_config.py                  |   3 +
- vllm_ascend/worker/v2/model_runner.py         |  21 +-
- vllm_ascend/worker/v2/spec_decode/__init__.py |   6 +
- .../worker/v2/spec_decode/mtp1_dspark6.py     | 403 ++++++++++++++++++
- 5 files changed, 700 insertions(+), 2 deletions(-)
- create mode 100644 tests/ut/spec_decode/test_mtp1_dspark6_hybrid.py
- create mode 100644 vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py
-
+diff --git a/docs/source/user_guide/configuration/additional_config.md b/docs/source/user_guide/configuration/additional_config.md
+index 17ada53ea..d2383204d 100644
+--- a/docs/source/user_guide/configuration/additional_config.md
++++ b/docs/source/user_guide/configuration/additional_config.md
+@@ -73,6 +73,7 @@ The following table lists additional configuration options available in vLLM Asc
+ | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
+ | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
+ | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
++| `mtp1_dspark6`                      | dict | `None`  | Opt-in serial MTP1 + DSpark hybrid drafting for Ascend MRV2 (`speculative_config.method=dspark`, eager mode, PP=1, prefilling CP=1, EPLB disabled). An empty object `{}` enables it with defaults; `mtp.max_model_len` optionally limits the nested one-step MTP draft. |
+ | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
+ | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
+ | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 diff --git a/tests/ut/spec_decode/test_mtp1_dspark6_hybrid.py b/tests/ut/spec_decode/test_mtp1_dspark6_hybrid.py
 new file mode 100644
-index 000000000..8229ee702
+index 000000000..955eea1d4
 --- /dev/null
 +++ b/tests/ut/spec_decode/test_mtp1_dspark6_hybrid.py
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,296 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""CPU checks for the serial MTP1 + DSpark MRV2 hybrid (no NPU imports)."""
 +
@@ -103,7 +97,9 @@ index 000000000..8229ee702
 +            raise AssertionError("not used by this CPU check")
 +
 +        def set_attn(self, *args, **kwargs):
-+            raise AssertionError("not used by this CPU check")
++            self.set_attn_args = (args, kwargs)
++            if len(args) > 2:
++                self.block_tables = args[2]
 +
 +    class FakeMTP:
 +        def __init__(self, vllm_config, device):
@@ -123,7 +119,7 @@ index 000000000..8229ee702
 +            pass
 +
 +        def set_attn(self, *args, **kwargs):
-+            pass
++            self.set_attn_args = (args, kwargs)
 +
 +        def update_max_model_len(self, value):
 +            pass
@@ -146,6 +142,7 @@ index 000000000..8229ee702
 +        "AscendDSparkSpeculator": FakeDSpark,
 +        "AscendMTPSpeculator": FakeMTP,
 +        "copy": __import__("copy").copy,
++        "get_ascend_config": lambda: NS(mtp1_dspark6=None),
 +    }
 +    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(_SOURCE), "exec"), ns)
 +    return ns, calls
@@ -181,6 +178,30 @@ index 000000000..8229ee702
 +        module.draft_groups(config, {"m"}, {"m"})
 +    with pytest.raises(ValueError, match="Missing"):
 +        module.draft_groups(config, {"other"}, {"m"})
++
++
++def test_attn_group_ids_and_set_attn_route_mtp_groups():
++    assert module.attn_group_ids([[object()], [], [object()]]) == {0, 2}
++
++    cls = module.AscendMTP1DSpark6
++    obj = object.__new__(cls)
++    obj.draft_attn_layer_names = {"d"}
++    obj.draft_kv_cache_group_ids = [1]
++    obj.mtp_config = None
++    obj.mtp = NS(
++        draft_attn_layer_names={"m"},
++        attn_groups=[[object()], []],
++    )
++    obj.mtp.set_attn = lambda *args, **kwargs: None
++    kv_cache_config = NS(
++        kv_cache_groups=[NS(layer_names=["target", "m"]), NS(layer_names=["d"])]
++    )
++    block_tables = NS(slot_mappings=torch.zeros(2, 4, dtype=torch.long))
++    obj.set_attn(NS(), kv_cache_config, block_tables, NS(), [])
++    assert obj.cache_groups == {"m": 0, "d": 1}
++    # DSpark gets a private slot buffer; the scheduler table stays untouched.
++    assert obj.block_tables.slot_mappings.tolist() == [[-1] * 4, [-1] * 4]
++    assert block_tables.slot_mappings.tolist() == [[0] * 4, [0] * 4]
 +
 +
 +class Head:
@@ -292,19 +313,42 @@ index 000000000..8229ee702
 +    assert obj._ds_first is not None and torch.equal(obj._ds_first, torch.tensor([8, 11]))
 +    assert obj._first is None
 diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
-index 29f2ec8ca..09e8e7a2b 100644
+index 29f2ec8ca..9ae2d8dc5 100644
 --- a/vllm_ascend/ascend_config.py
 +++ b/vllm_ascend/ascend_config.py
-@@ -2348,6 +2348,9 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
-         # Consumed in derive_and_validate as the SP MoE switch. Not an
-         # AscendConfig field, so strip it before extra="forbid" validation.
-         "enable_flashcomm1",
-+        # Consumed by the speculator factory / hybrid implementation, not an
-+        # AscendConfig field. Keep the user's dict intact for init_speculator.
-+        "mtp1_dspark6",
-         # injected fields (factory passes explicitly; a copy in additional_config would conflict)
-         "scheduler_config",
-         "sparse_kv_offload_config",
+@@ -663,6 +663,24 @@ class ExpertOffloadConfig:
+         return self
+ 
+ 
++@config
++class MTP1DSpark6MTPConfig:
++    """Options forwarded to the nested one-step MTP speculative config."""
++
++    max_model_len: int | None = Field(default=None, gt=0)
++
++
++@config
++class MTP1DSpark6Config:
++    """Configuration for the serial MTP1 + DSpark hybrid drafter.
++
++    Supplying ``additional_config.mtp1_dspark6 = {}`` enables the hybrid with
++    default options; unknown keys are rejected by pydantic.
++    """
++
++    mtp: MTP1DSpark6MTPConfig = dataclasses.field(default_factory=MTP1DSpark6MTPConfig)
++
++
+ @config
+ class AscendConfig:
+     """Configuration Object for additional_config from vllm.configs.
+@@ -910,6 +928,7 @@ class AscendConfig:
+     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
+     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
+     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
++    mtp1_dspark6: MTP1DSpark6Config | None = None
+ 
+     # ---- sub-configs declared later in this module ----
+     # Lambdas defer class lookup until construction, after module initialization.
 diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
 index 56398659a..95d7005e3 100644
 --- a/vllm_ascend/worker/v2/model_runner.py
@@ -359,14 +403,25 @@ index 56398659a..95d7005e3 100644
          # it from fa_v1 without importing the optional FA3 package.
          self._skip_fa3_cpu_length_sync = bool(draft_backends) and all(
 diff --git a/vllm_ascend/worker/v2/spec_decode/__init__.py b/vllm_ascend/worker/v2/spec_decode/__init__.py
-index 8a10f5dc9..7cd3f6474 100644
+index 8a10f5dc9..a30e35f9f 100644
 --- a/vllm_ascend/worker/v2/spec_decode/__init__.py
 +++ b/vllm_ascend/worker/v2/spec_decode/__init__.py
-@@ -83,6 +83,12 @@ def init_speculator(
+@@ -25,6 +25,8 @@ import torch
+ from vllm.config import CompilationMode, VllmConfig
+ from vllm.utils.import_utils import resolve_obj_by_qualname
+ 
++from vllm_ascend.ascend_config import get_ascend_config
++
+ if TYPE_CHECKING:
+     from vllm.v1.worker.gpu.states import RequestState
+ 
+@@ -83,6 +85,14 @@ def init_speculator(
          vllm_config = copy.copy(vllm_config)
          vllm_config.compilation_config = copy.copy(vllm_config.compilation_config)
          vllm_config.compilation_config.mode = CompilationMode.NONE
-+    if "mtp1_dspark6" in (vllm_config.additional_config or {}):
++    # ``getattr`` tolerates test stubs that replace ``_ASCEND_CONFIG`` with a
++    # SimpleNamespace lacking newer typed sub-config fields.
++    if getattr(get_ascend_config(), "mtp1_dspark6", None) is not None:
 +        if not speculative_config.use_dspark():
 +            raise ValueError("mtp1_dspark6 requires method=dspark")
 +        from .mtp1_dspark6 import AscendMTP1DSpark6
@@ -377,10 +432,10 @@ index 8a10f5dc9..7cd3f6474 100644
      qualname = speculator_config.speculator_class
 diff --git a/vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py b/vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py
 new file mode 100644
-index 000000000..33b4b8f2a
+index 000000000..248cf46a2
 --- /dev/null
 +++ b/vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,399 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Opt-in Ascend MRV2 serial MTP1 + DSpark hybrid drafting (285B port)."""
 +
@@ -391,6 +446,7 @@ index 000000000..33b4b8f2a
 +from vllm.config.compilation import CUDAGraphMode
 +from vllm.logger import logger
 +
++from vllm_ascend.ascend_config import get_ascend_config
 +from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
 +    uses_sfa_dspark_kv_transfer,
 +)
@@ -451,6 +507,11 @@ index 000000000..33b4b8f2a
 +    return groups
 +
 +
++def attn_group_ids(attn_groups):
++    """KV cache group ids that own at least one draft attention layer."""
++    return {gid for gid, groups in enumerate(attn_groups) if groups}
++
++
 +class AscendMTP1DSpark6(AscendDSparkSpeculator):
 +    """MTP proposes d0; DSpark keeps its B7 logits and Markov chain d1..dK.
 +
@@ -461,24 +522,14 @@ index 000000000..33b4b8f2a
 +    _speculator_name = "MTP1+DSpark6"
 +
 +    def __init__(self, vllm_config, device):
-+        opts = vllm_config.additional_config.get("mtp1_dspark6")
-+        if not isinstance(opts, dict):
-+            raise ValueError("additional_config.mtp1_dspark6 must be a JSON object")
-+        opts = dict(opts)
-+        parallel_flag = opts.pop("enable_parallel_draft", False)
-+        if parallel_flag:
-+            raise NotImplementedError("enable_parallel_draft is not ported to the 285B container yet")
-+        if opts.pop("trace", None) is not None:
-+            raise NotImplementedError("MTP/DSpark trace is not ported to the 285B container yet")
-+        if opts.pop("enable_tree_mtp_dspark", None):
-+            raise NotImplementedError("MTP/DSpark tree drafting is not ported to the 285B container yet")
-+        if vllm_config.additional_config.get("enable_tree_mtp_dspark"):
-+            raise NotImplementedError("enable_tree_mtp_dspark is not supported by this port")
-+        mtp_opts = opts.pop("mtp", {})
-+        if not isinstance(mtp_opts, dict):
-+            raise ValueError("mtp1_dspark6.mtp must be a JSON object")
-+        if opts:
-+            raise ValueError(f"Unknown mtp1_dspark6 keys: {sorted(opts)}")
++        # ``getattr`` mirrors the speculator factory and tolerates test stubs
++        # that replace the Ascend config singleton with a partial namespace.
++        cfg = getattr(get_ascend_config(), "mtp1_dspark6", None)
++        if cfg is None:
++            raise ValueError("mtp1_dspark6 is not enabled in additional_config")
++        mtp_opts: dict[str, int] = {}
++        if cfg.mtp.max_model_len is not None:
++            mtp_opts["max_model_len"] = cfg.mtp.max_model_len
 +
 +        parallel = vllm_config.parallel_config
 +        if parallel.pipeline_parallel_size != 1:
@@ -619,7 +670,7 @@ index 000000000..33b4b8f2a
 +            )
 +        if set(self.draft_kv_cache_group_ids) != {self.cache_groups[name] for name in ds}:
 +            raise RuntimeError("DSpark KV group routing mismatch")
-+        if set(self.mtp.draft_kv_cache_group_ids) != {self.cache_groups[name] for name in mtp}:
++        if attn_group_ids(self.mtp.attn_groups) != {self.cache_groups[name] for name in mtp}:
 +            raise RuntimeError("MTP KV group routing mismatch")
 +        logger.info("Hybrid KV groups: %s", self.cache_groups)
 +
@@ -784,6 +835,3 @@ index 000000000..33b4b8f2a
 +                )
 +                self.draft_tokens[:num_reqs, i] = sampled_i
 +                prev = sampled_i
--- 
-2.50.1 (Apple Git-155)
-
