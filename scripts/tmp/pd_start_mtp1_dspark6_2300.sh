@@ -168,6 +168,23 @@ def patch_template(path, is_dnode):
                 text,
                 count=1,
             )
+    # 直接写进真正启动 vllm serve 的模板：不依赖 vllm.sh 的 kubectl exec
+    # export 是否被继承；使用 :- 默认值，仍允许外部显式覆盖为 0/其他值。
+    env_exports = (
+        'export VLLM_ASCEND_FUSE_SFA_DCP_METADATA="${VLLM_ASCEND_FUSE_SFA_DCP_METADATA:-1}"\n'
+        'export VLLM_PER_GROUP_KV_POOLS="${VLLM_PER_GROUP_KV_POOLS:-1}"\n'
+        'export VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN="${VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN:-65536}"\n'
+        'export VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE="${VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE:-0.5}"\n'
+    )
+    if "VLLM_ASCEND_FUSE_SFA_DCP_METADATA" not in text:
+        text, n = re.subn(
+            r"(?m)^(\s*)nohup vllm serve",
+            lambda m: env_exports + m.group(1) + "nohup vllm serve",
+            text,
+            count=1,
+        )
+        if n != 1:
+            raise SystemExit(f"[ERR] {path}: nohup vllm serve anchor not found for env exports")
     open(path, "w", encoding="utf-8").write(text)
 
 
@@ -183,7 +200,7 @@ if "VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1" not in text:
 print(f"[ok] prepared {arm}: W={w} hybrid={is_hybrid}")
 PY
   log "===== $arm patched key lines ====="
-  grep -nE 'speculative-config|additional-config|compilation-config|async-scheduling|enforce-eager' "$W/pnode/run_dp_template.sh" "$W/dnode/run_dp_template.sh" | sed 's/^/  /'
+  grep -nE 'speculative-config|additional-config|compilation-config|async-scheduling|enforce-eager|VLLM_ASCEND_FUSE_SFA_DCP_METADATA|VLLM_PER_GROUP_KV_POOLS' "$W/pnode/run_dp_template.sh" "$W/dnode/run_dp_template.sh" | sed 's/^/  /'
   log "===== $arm vllm.sh env lines ====="
   grep -nE 'VLLM_ASCEND_FUSE_SFA_DCP_METADATA|VLLM_PER_GROUP_KV_POOLS|kubectl exec' "$W/vllm.sh" | sed 's/^/  /'
 }
