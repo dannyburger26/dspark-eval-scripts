@@ -32,6 +32,8 @@ EN_SRC="${EN_SRC:-/hpfs/huawei/yfb/datasets/data_en_prompt.jsonl}"
 ZH_SRC="${ZH_SRC:-/hpfs/huawei/yfb/datasets/data_zh_prompt.jsonl}"
 SRC_TEST="${SRC_TEST:-/hpfs/huawei/lzx/dspark-train/infer/eval-for-test/285b/dspark/ta-test/test.py}"
 FIXED_TEST="${FIXED_TEST:-$REPO/scripts/tmp/test_fixed_ts.py}"
+WEIGHTS="${WEIGHTS:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindex_kv_share_1m_8_261207_5000_hf}"
+DRAFT="${DRAFT:-/hpfs/huawei/lzx/weights-285b-128k-gqa-swa-think-xuxun-ckpt7-1217/checkpoints/checkpoint_best}"
 
 PNODE_MASTER="${PNODE_MASTER:-tele-4nodes-1m-pnode-yfb-mtp-nocache-master-0}"
 PNODE_WORKER="${PNODE_WORKER:-tele-4nodes-1m-pnode-yfb-mtp-nocache-worker-0}"
@@ -116,13 +118,13 @@ deploy_all() {
 
 start_all() {
   log "start base perf (c1) on $PNODE_MASTER dir=$DIR_PM"
-  sudo env POD="$PNODE_MASTER" DIR="$DIR_PM" MAX_NUM_SEQS=32 bash "$HARNESS" start base perf || return 1
+  sudo env POD="$PNODE_MASTER" DIR="$DIR_PM" MAX_NUM_SEQS=32 WEIGHTS="$WEIGHTS" DRAFT="$DRAFT" bash "$HARNESS" start base perf || return 1
   log "start hybrid perf (c1) on $PNODE_WORKER dir=$DIR_PW"
-  sudo env POD="$PNODE_WORKER" DIR="$DIR_PW" MAX_NUM_SEQS=32 bash "$HARNESS" start hybrid perf || return 1
+  sudo env POD="$PNODE_WORKER" DIR="$DIR_PW" MAX_NUM_SEQS=32 WEIGHTS="$WEIGHTS" DRAFT="$DRAFT" bash "$HARNESS" start hybrid perf || return 1
   log "start base perf (c100) on $DNODE_MASTER dir=$DIR_DM"
-  sudo env POD="$DNODE_MASTER" DIR="$DIR_DM" MAX_NUM_SEQS=32 bash "$HARNESS" start base perf || return 1
+  sudo env POD="$DNODE_MASTER" DIR="$DIR_DM" MAX_NUM_SEQS=32 WEIGHTS="$WEIGHTS" DRAFT="$DRAFT" bash "$HARNESS" start base perf || return 1
   log "start hybrid perf (c100) on $DNODE_WORKER dir=$DIR_DW"
-  sudo env POD="$DNODE_WORKER" DIR="$DIR_DW" MAX_NUM_SEQS=32 bash "$HARNESS" start hybrid perf || return 1
+  sudo env POD="$DNODE_WORKER" DIR="$DIR_DW" MAX_NUM_SEQS=32 WEIGHTS="$WEIGHTS" DRAFT="$DRAFT" bash "$HARNESS" start hybrid perf || return 1
 }
 
 ready_all() {
@@ -218,8 +220,12 @@ cmd="${1:-all}"
 case "$cmd" in
   all)
     log "===== 4-pod 160 run start (log=$LOG) ====="
+    log "WEIGHTS=$WEIGHTS"
+    log "DRAFT=$DRAFT"
     ensure_dataset || exit 1
     ensure_fixed_test || exit 1
+    log "===== preflight (target/draft config + patches) ====="
+    sudo env WEIGHTS="$WEIGHTS" DRAFT="$DRAFT" bash "$HARNESS" preflight || { log "[ERR] preflight failed"; exit 1; }
     log "===== stop old engines ====="
     stop_all
     log "===== deploy patches to 4 pods ====="
