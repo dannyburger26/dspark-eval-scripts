@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
-# 285B MTP1+DSpark6 2P1D PD 部署 + 2300 全量回放。
+# 285B MTP1+DSpark6 2P1D PD 双臂部署 + 100/2300 回放。
 #
-# 关键约束：
-#   - 原工程 W_SRC 只读，所有修改只发生在副本 W。
-#   - 当前 4 pod 的 workingDir 钉在原工程，必须按副本 W 路径重建 pod。
-#   - P/D 两侧都注入 additional_config.mtp1_dspark6={}，草稿统一为 DRAFT。
-#   - D 侧 cudagraph_mode=NONE、去 --async-scheduling；关闭 per-group KV pools。
-#   - 4 pod 代码 = 容器基线 006059699/0d296ae037 + mtp1_dspark6 patch。
+# 约束：
+#   - 不删除、不重建 pod，继续用现有 4 台 mtp-nocache pod。
+#   - 原工程 W_SRC 只读；base/hybrid 各用一份副本 W，所有日志/产物落在副本。
+#   - 双臂草稿统一为 1221 checkpoint_best；P/D 都保留原 per-group + FUSE 开关。
+#   - baseline: vllm-ascend 5af2620a + vllm 678841e064，纯 DSpark。
+#   - hybrid:   vllm-ascend 2e0ae7b1d + vllm 6952cbc84e，MTP1+DSpark6，
+#               P/D additional_config 都加 mtp1_dspark6={}，D 侧 FULL_DECODE_ONLY 图优化。
 #
 # 用法（root）：
-#   bash scripts/tmp/pd_start_mtp1_dspark6_2300.sh prepare     # 只复制/修补 W 副本并打印检查
-#   bash scripts/tmp/pd_start_mtp1_dspark6_2300.sh all         # prepare+重建 pod+deploy+start+smoke+2300
-#   bash scripts/tmp/pd_start_mtp1_dspark6_2300.sh stop        # 只停 PD（副本 vllm.sh/proxy.sh）
+#   bash scripts/tmp/pd_start_mtp1_dspark6_2300.sh prepare
+#   bash scripts/tmp/pd_start_mtp1_dspark6_2300.sh deploy base|hybrid
+#   bash scripts/tmp/pd_start_mtp1_dspark6_2300.sh start  base|hybrid
+#   bash scripts/tmp/pd_start_mtp1_dspark6_2300.sh test100 base|hybrid
+#   bash scripts/tmp/pd_start_mtp1_dspark6_2300.sh test2300 base|hybrid
+#   bash scripts/tmp/pd_start_mtp1_dspark6_2300.sh all100 base|hybrid
+#   bash scripts/tmp/pd_start_mtp1_dspark6_2300.sh all2300 base|hybrid
+#   bash scripts/tmp/pd_start_mtp1_dspark6_2300.sh stop
+#   bash scripts/tmp/pd_start_mtp1_dspark6_2300.sh status
 set -uo pipefail
 
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
@@ -23,18 +30,26 @@ NS="${NS:-lql}"
 REPO="${REPO:-/hpfs/huawei/yfb/dspark-eval-scripts}"
 HARNESS="${HARNESS:-$REPO/scripts/tmp/mtp1_dspark6_285b_test.sh}"
 REPLAY="${REPLAY:-$REPO/scripts/exp/tatest_pod_replay.sh}"
-ACJOB_DIR="${ACJOB_DIR:-/hpfs/huawei/yfb/ascend-acjob}"
-IMG="${IMG:-taphub.ai.com/library/vllm-ascend:vllm_v0.35.0_ascend_main_v2}"
-POD_TAG="${POD_TAG:-mtp-nocache}"
+PROXY_URL="${PROXY_URL:-http://10.127.45.129:3128}"
 
 W_SRC="${W_SRC:-/hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M-cmp-dspark}"
-W="${W:-/hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M-cmp-dmtp}"
+W_BASE="${W_BASE:-/hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M-cmp-5af-base}"
+W_HYBRID="${W_HYBRID:-/hpfs/huawei/yfb/indexshare_TeleChat4-285B-4node-2P1D-1M-cmp-5af-hybrid}"
 OUT_ROOT="${OUT_ROOT:-/hpfs/huawei/yfb/mtp1-dspark6-285b/pd}"
 DRAFT="${DRAFT:-/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/checkpoints/checkpoint_best}"
 WEIGHTS="${WEIGHTS:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindex_kv_share_1m_8_261207_5000_hf}"
-SRC_TEST="${SRC_TEST:-/hpfs/huawei/lzx/dspark-train/infer/eval-for-test/285b/dspark/ta-test/test.py}"
 FIXED_TEST="${FIXED_TEST:-$REPO/scripts/tmp/test_fixed_ts.py}"
+SRC_TEST="${SRC_TEST:-/hpfs/huawei/lzx/dspark-train/infer/eval-for-test/285b/dspark/ta-test/test.py}"
 
+VA_BASE="5af2620a257746abccda1870b80802ed6eb4e92a"
+VA_HYBRID="2e0ae7b1df2cd91cf6a1d31b482b71569d973d98"
+VL_BASE="678841e0647a8d64a1402bbb3e5b6c2588ddb8da"
+VL_HYBRID="6952cbc84e6e9209a0b4f7c45d78b398a7da18ca"
+VA_BASE_BRANCH="feat/per-group-kv-pools-generic"
+VL_BASE_BRANCH="feat/per-group-kv-pools-generic"
+HYBRID_BRANCH="feat/mtp1-dspark6-285b-5af"
+
+POD_TAG="${POD_TAG:-mtp-nocache}"
 PNODE_MASTER="${PNODE_MASTER:-tele-4nodes-1m-pnode-yfb-${POD_TAG}-master-0}"
 PNODE_WORKER="${PNODE_WORKER:-tele-4nodes-1m-pnode-yfb-${POD_TAG}-worker-0}"
 DNODE_MASTER="${DNODE_MASTER:-tele-4nodes-1m-dnode-yfb-${POD_TAG}-master-0}"
@@ -47,17 +62,33 @@ exec > >(tee -a "$LOG") 2>&1
 log() { echo "[$(date '+%F %T')] $*"; }
 
 pod_ip() { sudo kubectl get pod -n "$NS" "$1" -o jsonpath='{.status.podIP}' 2>/dev/null; }
+w_for_arm() { [[ "$1" == base ]] && echo "$W_BASE" || echo "$W_HYBRID"; }
+start_marker() { echo "$OUT_ROOT/start_$1.marker"; }
 
 check_args() {
-  [[ "$W" != "$W_SRC" ]] || { log "[ERR] W must differ from W_SRC (never modify the original template)"; return 1; }
+  [[ "$W_BASE" != "$W_SRC" && "$W_HYBRID" != "$W_SRC" ]] || { log "[ERR] W copies must differ from W_SRC"; return 1; }
   [[ -d "$W_SRC" && -f "$W_SRC/vllm.sh" ]] || { log "[ERR] W_SRC invalid: $W_SRC"; return 1; }
   [[ -d "$DRAFT" && -f "$DRAFT/config.json" ]] || { log "[ERR] DRAFT invalid: $DRAFT"; return 1; }
   [[ -d "$WEIGHTS" ]] || { log "[ERR] WEIGHTS invalid: $WEIGHTS"; return 1; }
 }
 
-prepare_w() {
+ensure_fixed_test() {
+  if [[ ! -f "$FIXED_TEST" ]]; then
+    mkdir -p "$(dirname "$FIXED_TEST")"
+    cp "$SRC_TEST" "$FIXED_TEST"
+    sed -i 's/^_timestamp_prefix = .*/_timestamp_prefix = "[2026-12-29 00:00:00] "/' "$FIXED_TEST"
+  fi
+  grep -q '^_timestamp_prefix = "\[2026-12-29 00:00:00\] "' "$FIXED_TEST" || {
+    cp "$SRC_TEST" "$FIXED_TEST"
+    sed -i 's/^_timestamp_prefix = .*/_timestamp_prefix = "[2026-12-29 00:00:00] "/' "$FIXED_TEST"
+  }
+}
+
+prepare_w_arm() {
+  local arm="$1" W
+  W="$(w_for_arm "$arm")"
   check_args || return 1
-  log "copy W_SRC -> W: $W_SRC -> $W"
+  log "===== prepare $arm: $W_SRC -> $W ====="
   if command -v rsync >/dev/null 2>&1; then
     rsync -a --delete --exclude 'vllm_profile' "$W_SRC/" "$W/"
   else
@@ -69,15 +100,16 @@ prepare_w() {
   grep -rl "$W_SRC" "$W" --include='*.sh' 2>/dev/null | while IFS= read -r f; do
     [[ -n "$f" ]] && sed -i "s#$W_SRC#$W#g" "$f"
   done || true
-  # 清理从原工程带过来的旧 master ip / rank 锁，避免新引擎 slave 读到旧 IP
   rm -f "$W"/pnode/master*.ip "$W"/pnode/*rank.lock* "$W"/dnode/master*.ip "$W"/dnode/*rank.lock* 2>/dev/null || true
 
-  python3 - "$W" "$DRAFT" <<'PY'
+  python3 - "$W" "$DRAFT" "$arm" <<'PY'
 import json
 import re
 import sys
 
-w, draft = sys.argv[1:3]
+w, draft, arm = sys.argv[1:4]
+is_hybrid = arm == "hybrid"
+DEFAULT_CAPTURE_SIZES = [7, 8, 14, 16, 21, 24, 28, 32, 35, 42, 48, 56, 64, 70, 96, 98, 128, 133, 192, 196, 256, 259, 385, 448, 512]
 
 
 def patch_json_arg(text, flag, fn, required=True):
@@ -109,33 +141,25 @@ def patch_template(path, is_dnode):
         cfg["draft_sample_method"] = "greedy"
         cfg["rejection_sample_method"] = "standard"
         cfg["draft_enable_eplb"] = False
-        cfg.pop("index_share_for_mtp_iteration", None)
-        cfg.pop("dspark_draft_topk", None)
-        cfg.pop("enable_adaptive_verification", None)
+        for key in ("index_share_for_mtp_iteration", "dspark_draft_topk", "enable_adaptive_verification"):
+            cfg.pop(key, None)
 
     def add(cfg):
-        cfg["mtp1_dspark6"] = {}
+        if is_hybrid:
+            cfg["mtp1_dspark6"] = {}
+        else:
+            cfg.pop("mtp1_dspark6", None)
+
+    def comp(cfg):
+        # 双臂都保持原 W 的 D 侧图优化配置；hybrid 代码已适配 FULL_DECODE_ONLY。
+        cfg["cudagraph_mode"] = "FULL_DECODE_ONLY"
+        cfg.setdefault("cudagraph_capture_sizes", DEFAULT_CAPTURE_SIZES)
 
     text = patch_json_arg(text, "--speculative-config", spec)
     text = patch_json_arg(text, "--additional-config", add)
-
     if is_dnode:
-        # hybrid 强制 cudagraph_mode=NONE，且先关闭 async-scheduling
-        text = patch_json_arg(
-            text,
-            "--compilation-config",
-            lambda c: (c.__setitem__("cudagraph_mode", "NONE"), c.pop("cudagraph_capture_sizes", None)),
-            required=False,
-        )
-        if "--compilation-config" not in text:
-            text = re.sub(
-                r"(?m)^(\s*)(--speculative-config\s+)",
-                r"\1--compilation-config '{\"cudagraph_mode\": \"NONE\"}' \\\n\1\2",
-                text,
-                count=1,
-            )
-        text = re.sub(r"(?m)^\s*--async-scheduling\s*\\\s*\n", "", text)
-        text = text.replace(" --async-scheduling", "")
+        text = patch_json_arg(text, "--compilation-config", comp)
+        # 保留 --async-scheduling（原 W 配置，双臂一致）
     else:
         if "--enforce-eager" not in text:
             text = re.sub(
@@ -150,32 +174,35 @@ def patch_template(path, is_dnode):
 for rel, is_d in (("pnode/run_dp_template.sh", False), ("dnode/run_dp_template.sh", True)):
     patch_template(f"{w}/{rel}", is_d)
 
-# vllm.sh：去掉 per-group KV pools 相关 env，保留 FUSE_SFA_DCP=1
 vllm_sh = f"{w}/vllm.sh"
 text = open(vllm_sh, encoding="utf-8").read()
-text = re.sub(r"\s*VLLM_PER_GROUP_KV_POOLS[A-Z_]*=\S+", "", text)
-open(vllm_sh, "w", encoding="utf-8").write(text)
-print("[ok] patched pnode/dnode templates and vllm.sh")
+if "VLLM_PER_GROUP_KV_POOLS=1" not in text:
+    raise SystemExit(f"[ERR] {vllm_sh}: VLLM_PER_GROUP_KV_POOLS=1 missing; refusing to silently change env")
+if "VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1" not in text:
+    raise SystemExit(f"[ERR] {vllm_sh}: VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1 missing; refusing to silently change env")
+print(f"[ok] prepared {arm}: W={w} hybrid={is_hybrid}")
 PY
-  log "===== patched key lines ====="
+  log "===== $arm patched key lines ====="
   grep -nE 'speculative-config|additional-config|compilation-config|async-scheduling|enforce-eager' "$W/pnode/run_dp_template.sh" "$W/dnode/run_dp_template.sh" | sed 's/^/  /'
-  log "===== vllm.sh env lines ====="
+  log "===== $arm vllm.sh env lines ====="
   grep -nE 'VLLM_ASCEND_FUSE_SFA_DCP_METADATA|VLLM_PER_GROUP_KV_POOLS|kubectl exec' "$W/vllm.sh" | sed 's/^/  /'
 }
 
-ensure_fixed_test() {
-  if [[ ! -f "$FIXED_TEST" ]]; then
-    mkdir -p "$(dirname "$FIXED_TEST")"
-    cp "$SRC_TEST" "$FIXED_TEST"
-    sed -i 's/^_timestamp_prefix = .*/_timestamp_prefix = "[2026-12-29 00:00:00] "/' "$FIXED_TEST"
-  fi
-  grep -q '^_timestamp_prefix = "\[2026-12-29 00:00:00\] "' "$FIXED_TEST" || {
-    cp "$SRC_TEST" "$FIXED_TEST"
-    sed -i 's/^_timestamp_prefix = .*/_timestamp_prefix = "[2026-12-29 00:00:00] "/' "$FIXED_TEST"
-  }
+prepare_all() {
+  prepare_w_arm base || return 1
+  prepare_w_arm hybrid || return 1
+}
+
+single_node_active() {
+  local pod
+  for pod in "${ALL_PODS[@]}"; do
+    sudo kubectl exec -n "$NS" "$pod" -- bash -lc "ps -eo args | grep '[v]llm serve' | grep -q 'port 8010'" 2>/dev/null && return 0
+  done
+  return 1
 }
 
 stop_single_node_engines() {
+  single_node_active || { log "[info] no single-node port-8010 engine"; return 0; }
   local pair pod dir
   for pair in \
     "$PNODE_MASTER:/hpfs/huawei/yfb/mtp1-dspark6-285b" \
@@ -187,83 +214,183 @@ stop_single_node_engines() {
     log "stop single-node pod=$pod dir=$dir"
     sudo env POD="$pod" DIR="$dir" bash "$HARNESS" stop || log "[warn] stop nonzero pod=$pod dir=$dir"
   done
+  if single_node_active; then
+    log "[ERR] port-8010 engine still present; refusing to start PD"
+    return 1
+  fi
 }
 
-recreate_pods() {
-  log "delete acjobs pnode/dnode"
-  (cd "$ACJOB_DIR" && ./acjob.sh delete -n "tele-4nodes-1m-pnode-yfb-${POD_TAG}" -k "sudo kubectl") || true
-  (cd "$ACJOB_DIR" && ./acjob.sh delete -n "tele-4nodes-1m-dnode-yfb-${POD_TAG}" -k "sudo kubectl") || true
-  for i in $(seq 1 60); do
-    n=$(sudo kubectl get pods -n "$NS" -o name 2>/dev/null | grep -- "-yfb-${POD_TAG}-" | wc -l)
-    [[ "$n" -eq 0 ]] && break
+stop_pd_engines_for_w() {
+  local W="$1" pod
+  for pod in "${ALL_PODS[@]}"; do
+    log "stop PD engines in pod=$pod W=$W"
+    sudo kubectl exec -n "$NS" "$pod" -- env W="$W" bash -lc '
+      set -u
+      found=""
+      for d in "$W/pnode" "$W/dnode"; do
+        pids=""
+        for p in /proc/[0-9]*; do
+          pid="${p#/proc/}"
+          cwd="$(readlink "$p/cwd" 2>/dev/null || true)"
+          case "$cwd" in
+            "$d"|"$d"/*) pids="$pids $pid" ;;
+          esac
+        done
+        if [ -n "$pids" ]; then
+          echo "stopping PIDs under $d:$pids"
+          pids_csv="$(echo $pids | tr " " "," | sed 's/^,//;s/,$//')"
+          ps -o pid,ppid,args -p "$pids_csv" 2>/dev/null | head -20
+          kill -TERM $pids 2>/dev/null || true
+          found="$found $pids"
+        fi
+      done
+      if [ -n "$found" ]; then
+        for i in $(seq 1 60); do
+          alive=""
+          for d in "$W/pnode" "$W/dnode"; do
+            for p in /proc/[0-9]*; do
+              pid="${p#/proc/}"
+              cwd="$(readlink "$p/cwd" 2>/dev/null || true)"
+              case "$cwd" in "$d"|"$d"/*) alive="$alive $pid" ;; esac
+            done
+          done
+          [ -z "$alive" ] && break
+          sleep 5
+        done
+        if [ -n "$alive" ]; then
+          echo "force stopping remaining PIDs:$alive"
+          kill -KILL $alive 2>/dev/null || true
+        fi
+      else
+        echo "no matching processes"
+      fi
+    ' || log "[warn] stop PD nonzero pod=$pod W=$W"
+  done
+}
+
+stop_pd_all() {
+  stop_pd_engines_for_w "$W_BASE"
+  stop_pd_engines_for_w "$W_HYBRID"
+  for W in "$W_BASE" "$W_HYBRID"; do
+    [[ -d "$W" ]] && { (cd "$W" && yes y | bash proxy.sh stop) >> "$OUT_ROOT/logs/proxy_stop.log" 2>&1 || true; }
+  done
+}
+
+checkout_arm() {
+  local arm="$1" va_sha va_branch vl_sha vl_branch pod
+  if [[ "$arm" == base ]]; then
+    va_sha="$VA_BASE"; va_branch="$VA_BASE_BRANCH"; vl_sha="$VL_BASE"; vl_branch="$VL_BASE_BRANCH"
+  elif [[ "$arm" == hybrid ]]; then
+    va_sha="$VA_HYBRID"; va_branch="$HYBRID_BRANCH"; vl_sha="$VL_HYBRID"; vl_branch="$HYBRID_BRANCH"
+  else
+    log "[ERR] arm must be base|hybrid"; return 1
+  fi
+  log "===== checkout $arm: vllm-ascend=$va_sha vllm=$vl_sha ====="
+  for pod in "${ALL_PODS[@]}"; do
+    log "checkout $arm pod=$pod"
+    sudo kubectl exec -n "$NS" "$pod" -- env http_proxy="$PROXY_URL" https_proxy="$PROXY_URL" GIT_TERMINAL_PROMPT=0 \
+      VA_SHA="$va_sha" VA_BRANCH="$va_branch" VL_SHA="$vl_sha" VL_BRANCH="$vl_branch" ARM="$arm" bash -lc '
+      set -e
+      cd /vllm-workspace/vllm-ascend
+      rm -f vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py tests/ut/spec_decode/test_mtp1_dspark6_hybrid.py
+      git fetch --no-tags https://github.com/dannyburger26/vllm-ascend.git "$VA_BRANCH" >/dev/null
+      git checkout -f "$VA_SHA" >/dev/null
+      test "$(git rev-parse HEAD)" = "$VA_SHA"
+      git diff --quiet
+      git diff --cached --quiet
+      cd /vllm-workspace/vllm
+      git fetch --no-tags https://github.com/dannyburger26/vllm.git "$VL_BRANCH" >/dev/null
+      git checkout -f "$VL_SHA" >/dev/null
+      test "$(git rev-parse HEAD)" = "$VL_SHA"
+      git diff --quiet
+      git diff --cached --quiet
+      if [ "$ARM" = hybrid ]; then
+        test -f /vllm-workspace/vllm-ascend/vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py
+      else
+        test ! -f /vllm-workspace/vllm-ascend/vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py
+      fi
+      echo "ascend=$(git -C /vllm-workspace/vllm-ascend log --oneline -1)"
+      echo "vllm=$(git -C /vllm-workspace/vllm log --oneline -1)"
+    ' || { log "[ERR] checkout failed pod=$pod arm=$arm"; return 1; }
+  done
+}
+
+start_pd_arm() {
+  local arm="$1" W marker pod i ok ip f p_logs=() d_logs=()
+  W="$(w_for_arm "$arm")"
+  marker="$(start_marker "$arm")"
+  [[ -d "$W" && -f "$W/vllm.sh" ]] || { log "[ERR] $W missing; run prepare first"; return 1; }
+  ensure_fixed_test || return 1
+  log "===== start $arm: W=$W marker=$marker ====="
+  stop_single_node_engines || return 1
+  stop_pd_all
+  for i in $(seq 1 24); do
+    local busy=0
+    for pod in "${ALL_PODS[@]}"; do
+      ip="$(pod_ip "$pod")"
+      [[ -n "$ip" && "$(curl -s --noproxy '*' -m 2 -o /dev/null -w '%{http_code}' "http://$ip:7100/v1/models" 2>/dev/null)" == "200" ]] && busy=1
+    done
+    [[ "$busy" -eq 0 ]] && break
     sleep 5
   done
-  log "create acjobs with workingDir under $W"
-  (cd "$ACJOB_DIR" && ACJOB_WORKING_DIR_MASTER="$W/pnode" ACJOB_WORKING_DIR_WORKER="$W/pnode" ./acjob.sh create -w 1 -b 32 -a 2 -n "tele-4nodes-1m-pnode-yfb-${POD_TAG}" -i "$IMG" -k "sudo kubectl") || return 1
-  (cd "$ACJOB_DIR" && ACJOB_WORKING_DIR_MASTER="$W/dnode" ACJOB_WORKING_DIR_WORKER="$W/dnode" ./acjob.sh create -w 1 -b 32 -a 2 -n "tele-4nodes-1m-dnode-yfb-${POD_TAG}" -i "$IMG" -k "sudo kubectl") || return 1
-  for i in $(seq 1 120); do
-    ok=0
-    for p in "${ALL_PODS[@]}"; do
-      [[ "$(sudo kubectl get pod -n "$NS" "$p" -o jsonpath='{.status.phase}' 2>/dev/null)" == "Running" ]] && ok=$((ok+1))
-    done
-    [[ "$ok" -eq 4 ]] && { log "[ok] 4 pods Running"; break; }
-    [[ $((i % 6)) -eq 0 ]] && log "waiting pods Running: $ok/4"
-    sleep 10
-  done
-  [[ "$ok" -eq 4 ]] || { log "[ERR] pods not Running"; return 1; }
-  for p in "${ALL_PODS[@]}"; do log "pod $p ip=$(pod_ip "$p") workingDir=$(sudo kubectl get pod -n "$NS" "$p" -o jsonpath='{.spec.containers[0].workingDir}')"; done
-}
-
-deploy_patches() {
-  local pod
-  for pod in "${ALL_PODS[@]}"; do
-    log "deploy hybrid patch pod=$pod"
-    sudo env POD="$pod" DIR="$OUT_ROOT/deploy/$pod" bash "$HARNESS" deploy || return 1
-    sudo kubectl exec -n "$NS" "$pod" -- test -f /vllm-workspace/vllm-ascend/vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py \
-      || { log "[ERR] mtp1_dspark6.py missing in $pod"; return 1; }
-  done
-}
-
-start_pd() {
-  log "start PD via $W/vllm.sh"
-  touch "$OUT_ROOT/pd_start.marker"
-  (cd "$W" && yes y | bash vllm.sh start) >> "$OUT_ROOT/logs/vllm_start.log" 2>&1 || { log "[ERR] vllm.sh start failed"; return 1; }
-  local ready=0 i ok ip
+  if [[ "${busy:-0}" -ne 0 ]]; then
+    log "[ERR] port 7100 still serving after stop; refusing to start duplicate engines"
+    return 1
+  fi
+  checkout_arm "$arm" || return 1
+  touch "$marker"
+  (cd "$W" && yes y | bash vllm.sh start) >> "$OUT_ROOT/logs/vllm_start_${arm}.log" 2>&1 || { log "[ERR] vllm.sh start failed"; return 1; }
   for i in $(seq 1 90); do
     ok=0
-    for p in "${ALL_PODS[@]}"; do
-      ip="$(pod_ip "$p")"
+    for pod in "${ALL_PODS[@]}"; do
+      ip="$(pod_ip "$pod")"
       [[ -n "$ip" && "$(curl -s --noproxy '*' -m 3 -o /dev/null -w '%{http_code}' "http://$ip:7100/v1/models" 2>/dev/null)" == "200" ]] && ok=$((ok+1))
     done
-    [[ "$ok" -eq 4 ]] && { log "[ok] 7100 ready 4/4"; ready=1; break; }
+    [[ "$ok" -eq 4 ]] && { log "[ok] 7100 ready 4/4"; break; }
     [[ $((i % 6)) -eq 0 ]] && log "7100 ready $ok/4 ..."
     sleep 30
   done
-  [[ "$ready" -eq 1 ]] || { log "[ERR] 7100 not ready"; tail -n 80 "$W"/pnode/*.log 2>/dev/null | tail -80; return 1; }
-  local f n_p n_d
-  mapfile -t p_logs < <(find "$W/pnode" -maxdepth 1 -name '*.log' -newer "$OUT_ROOT/pd_start.marker" 2>/dev/null)
-  mapfile -t d_logs < <(find "$W/dnode" -maxdepth 1 -name '*.log' -newer "$OUT_ROOT/pd_start.marker" 2>/dev/null)
-  n_p=0; n_d=0
-  for f in "${p_logs[@]}"; do
-    grep -aq 'MTP1+DSpark6 configured' "$f" && grep -aq 'Hybrid KV groups' "$f" && n_p=$((n_p+1))
-    grep -aq 'Per-group KV pools enabled' "$f" && { log "[ERR] per-group still enabled in $f"; return 1; }
+  [[ "${ok:-0}" -eq 4 ]] || { log "[ERR] 7100 not ready"; tail -n 80 "$W"/pnode/*.log 2>/dev/null | tail -80; return 1; }
+
+  # 校验日志确实落在副本 W，而不是原工程 W_SRC
+  if find "$W_SRC/pnode" "$W_SRC/dnode" -maxdepth 1 -name '*.log' -newer "$marker" 2>/dev/null | grep -q .; then
+    log "[ERR] new logs found in W_SRC; start.sh still points to original W (no pod deleted)"; return 1
+  fi
+  mapfile -t p_logs < <(find "$W/pnode" -maxdepth 1 -name '*.log' -newer "$marker" 2>/dev/null)
+  mapfile -t d_logs < <(find "$W/dnode" -maxdepth 1 -name '*.log' -newer "$marker" 2>/dev/null)
+  log "new logs: P=${#p_logs[@]} D=${#d_logs[@]}"
+  [[ ${#p_logs[@]} -ge 2 && ${#d_logs[@]} -ge 2 ]] || { log "[ERR] not all P/D logs landed in W copy"; find "$W/pnode" "$W/dnode" -maxdepth 1 -name '*.log' | tail -10; return 1; }
+  for f in "${p_logs[@]}" "${d_logs[@]}"; do
+    grep -aq 'Per-group KV pools enabled' "$f" && log "per-group enabled: $f" || log "[warn] per-group enabled not found: $f"
+    if [[ "$arm" == hybrid ]]; then
+      grep -aq 'MTP1+DSpark6 configured' "$f" || { log "[ERR] MTP1+DSpark6 configured missing in $f"; tail -n 60 "$f"; return 1; }
+      grep -aq 'Hybrid KV groups' "$f" || { log "[ERR] Hybrid KV groups missing in $f"; tail -n 60 "$f"; return 1; }
+    else
+      grep -aq 'MTP1+DSpark6' "$f" && { log "[ERR] baseline log contains MTP1+DSpark6 in $f"; return 1; } || true
+    fi
   done
-  for f in "${d_logs[@]}"; do
-    grep -aq 'MTP1+DSpark6 configured' "$f" && grep -aq 'Hybrid KV groups' "$f" && n_d=$((n_d+1))
-    grep -aq 'Per-group KV pools enabled' "$f" && { log "[ERR] per-group still enabled in $f"; return 1; }
+  log "[ok] $arm logs verified (P/D hybrid config: $arm)"
+
+  (cd "$W" && yes y | bash proxy.sh start) >> "$OUT_ROOT/logs/proxy_start_${arm}.log" 2>&1 || { log "[ERR] proxy.sh start failed"; return 1; }
+  ip="$(pod_ip "$PNODE_MASTER")"
+  for i in $(seq 1 30); do
+    [[ "$(curl -s --noproxy '*' -m 3 -o /dev/null -w '%{http_code}' "http://$ip:8000/healthcheck" 2>/dev/null)" == "200" ]] && break
+    sleep 5
   done
-  log "P logs configured+Hybrid=$n_p/${#p_logs[@]}; D logs configured+Hybrid=$n_d/${#d_logs[@]}"
-  [[ "$n_p" -ge 2 && "$n_d" -ge 2 ]] || { log "[ERR] hybrid not configured on all P/D pods"; for f in "${p_logs[@]}" "${d_logs[@]}"; do echo "== $f"; tail -n 30 "$f"; done; return 1; }
-  log "[ok] P/D logs show MTP1+DSpark6 configured + Hybrid KV groups, no per-group"
-  (cd "$W" && yes y | bash proxy.sh start) >> "$OUT_ROOT/logs/proxy_start.log" 2>&1 || { log "[ERR] proxy.sh start failed"; return 1; }
-  sleep 5
-  local pip
-  pip="$(pod_ip "$PNODE_MASTER")"
-  log "proxy on http://$pip:8000 -> $(curl -s --noproxy '*' -m 5 -o /dev/null -w '%{http_code}' "http://$pip:8000/healthcheck" 2>/dev/null)"
+  log "proxy http://$ip:8000/healthcheck -> $(curl -s --noproxy '*' -m 5 -o /dev/null -w '%{http_code}' "http://$ip:8000/healthcheck" 2>/dev/null)"
+
+  log "===== smoke $arm ====="
+  run_replay "$arm" "${arm}_pd_smoke" 2 1 0 64 600 en || return 1
+  if [[ "$arm" == hybrid ]]; then
+    grep -Raq 'MTP1+DSpark6 active' "$W"/dnode/*.log || { log "[ERR] no MTP1+DSpark6 active in D logs after smoke"; return 1; }
+  else
+    grep -Raq 'MTP1+DSpark6 active' "$W"/dnode/*.log && { log "[ERR] baseline D log unexpectedly shows MTP1+DSpark6 active"; return 1; } || true
+  fi
+  log "[ok] $arm service ready and smoke passed"
 }
 
 run_replay() {
-  local tag="$1" limit="$2" conc="$3" temp="$4" max_tokens="$5" timeout="$6" dataset="${7:-79dw4_full}"
+  local arm="$1" tag="$2" limit="$3" conc="$4" temp="$5" max_tokens="$6" timeout="$7" dataset="${8:-79dw4_full}"
   local pip dmip dwip tdir logf
   pip="$(pod_ip "$PNODE_MASTER")"
   dmip="$(pod_ip "$DNODE_MASTER")"
@@ -272,45 +399,90 @@ run_replay() {
   logf="$OUT_ROOT/logs/replay_${tag}.log"
   mkdir -p "$tdir"
   cp "$FIXED_TEST" "$tdir/test.py"
-  log "replay tag=$tag dataset=$dataset limit=$limit conc=$conc temp=$temp max_tokens=$max_tokens timeout=$timeout P=$pip D=$dmip,$dwip"
+  log "replay arm=$arm tag=$tag dataset=$dataset limit=$limit conc=$conc temp=$temp max_tokens=$max_tokens timeout=$timeout P=$pip D=$dmip,$dwip"
   env SERVICE_URL="http://$pip:8000" PREFLIGHT_URL="http://$pip:7100" METRICS_URLS="http://$dmip:7100,http://$dwip:7100" \
     MODEL=TeleChat3-285B DATASET="$dataset" LIMIT="$limit" CONCURRENT="$conc" TEMPERATURE="$temp" TIMEOUT="$timeout" \
     PAYLOAD_MAX_TOKENS="$max_tokens" RUN_TAG="$tag" TATEST_DIR="$tdir" TEST_PY_SRC="$FIXED_TEST" \
     bash "$REPLAY" 2>&1 | tee "$logf"
+  local rc=${PIPESTATUS[0]}
+  grep -aE 'Δaccepted|per-position|AL =|失败请求|请求超时' "$logf" | tail -8 || true
+  return "$rc"
+}
+
+check_service() {
+  local arm="$1" pod ip ok=0
+  for pod in "${ALL_PODS[@]}"; do
+    ip="$(pod_ip "$pod")"
+    [[ -n "$ip" && "$(curl -s --noproxy '*' -m 3 -o /dev/null -w '%{http_code}' "http://$ip:7100/v1/models" 2>/dev/null)" == "200" ]] && ok=$((ok+1))
+  done
+  [[ "$ok" -eq 4 ]] || { log "[ERR] service not ready ($ok/4)"; return 1; }
+  ip="$(pod_ip "$PNODE_MASTER")"
+  [[ "$(curl -s --noproxy '*' -m 5 -o /dev/null -w '%{http_code}' "http://$ip:8000/healthcheck" 2>/dev/null)" == "200" ]] || { log "[ERR] proxy not ready"; return 1; }
+}
+
+test100_arm() {
+  local arm="$1"
+  check_service "$arm" || return 1
+  run_replay "$arm" "${arm}_pd_100_1221" 100 100 0.8 65536 "${TIMEOUT_100:-3600}" 79dw4_full
+}
+
+test2300_arm() {
+  local arm="$1"
+  check_service "$arm" || return 1
+  run_replay "$arm" "${arm}_pd_2300_1221" 2300 100 0.8 65536 "${TIMEOUT_2300:-7200}" 79dw4_full
+}
+
+status_all() {
+  local pod ip
+  for pod in "${ALL_PODS[@]}"; do
+    ip="$(pod_ip "$pod")"
+    log "pod=$pod ip=$ip 7100=$(curl -s --noproxy '*' -m 3 -o /dev/null -w '%{http_code}' "http://$ip:7100/v1/models" 2>/dev/null)"
+    sudo kubectl exec -n "$NS" "$pod" -- bash -lc 'echo "ascend=$(git -C /vllm-workspace/vllm-ascend log --oneline -1)"; echo "vllm=$(git -C /vllm-workspace/vllm log --oneline -1)"' 2>/dev/null | sed 's/^/  /'
+  done
+  ip="$(pod_ip "$PNODE_MASTER")"
+  log "proxy http://$ip:8000/healthcheck=$(curl -s --noproxy '*' -m 3 -o /dev/null -w '%{http_code}' "http://$ip:8000/healthcheck" 2>/dev/null)"
 }
 
 cmd="${1:-prepare}"
 case "$cmd" in
   prepare)
-    prepare_w
+    prepare_all
     ;;
-  all)
-    log "===== PD hybrid 2300 start (log=$LOG) ====="
-    log "DRAFT=$DRAFT"
-    log "W=$W"
-    prepare_w || exit 1
-    ensure_fixed_test || exit 1
-    log "===== stop single-node engines ====="
-    stop_single_node_engines
-    log "===== recreate pods with W workingDir ====="
-    recreate_pods || exit 1
-    log "===== deploy hybrid patches ====="
-    deploy_patches || exit 1
-    log "===== start PD ====="
-    start_pd || exit 1
-    log "===== smoke (2 prompts, conc1, temp0, max_tokens64) ====="
-    run_replay pd_smoke 2 1 0 64 600 en || exit 1
-    grep -Raq 'MTP1+DSpark6 active' "$W"/dnode/*.log || { log "[ERR] no MTP1+DSpark6 active in D logs after smoke"; exit 1; }
-    log "===== full 2300 replay (conc100, temp0.8) ====="
-    run_replay hybrid_pd_2300_1221 2300 100 0.8 65536 1800 || exit 1
-    log "DONE. PD remains running."
+  deploy)
+    arm="${2:-}"; [[ "$arm" == base || "$arm" == hybrid ]] || { echo "Usage: sudo bash $0 deploy base|hybrid" >&2; exit 2; }
+    checkout_arm "$arm"
+    ;;
+  start)
+    arm="${2:-}"; [[ "$arm" == base || "$arm" == hybrid ]] || { echo "Usage: sudo bash $0 start base|hybrid" >&2; exit 2; }
+    start_pd_arm "$arm"
+    ;;
+  test100)
+    arm="${2:-}"; [[ "$arm" == base || "$arm" == hybrid ]] || { echo "Usage: sudo bash $0 test100 base|hybrid" >&2; exit 2; }
+    test100_arm "$arm"
+    ;;
+  test2300)
+    arm="${2:-}"; [[ "$arm" == base || "$arm" == hybrid ]] || { echo "Usage: sudo bash $0 test2300 base|hybrid" >&2; exit 2; }
+    test2300_arm "$arm"
+    ;;
+  all100)
+    arm="${2:-}"; [[ "$arm" == base || "$arm" == hybrid ]] || { echo "Usage: sudo bash $0 all100 base|hybrid" >&2; exit 2; }
+    start_pd_arm "$arm" && test100_arm "$arm"
+    ;;
+  all2300)
+    arm="${2:-}"; [[ "$arm" == base || "$arm" == hybrid ]] || { echo "Usage: sudo bash $0 all2300 base|hybrid" >&2; exit 2; }
+    start_pd_arm "$arm" && test2300_arm "$arm"
     ;;
   stop)
-    (cd "$W" && yes y | bash proxy.sh stop) || true
-    (cd "$W" && yes y | bash vllm.sh stop) || true
+    stop_pd_all
+    ;;
+  stop-single)
+    stop_single_node_engines
+    ;;
+  status)
+    status_all
     ;;
   *)
-    echo "Usage: sudo bash $0 {prepare|all|stop}" >&2
+    echo "Usage: sudo bash $0 {prepare|deploy|start|test100|test2300|all100|all2300|stop|stop-single|status} [base|hybrid]" >&2
     exit 2
     ;;
 esac
