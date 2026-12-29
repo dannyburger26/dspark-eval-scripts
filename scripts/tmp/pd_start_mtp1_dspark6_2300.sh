@@ -218,23 +218,50 @@ single_node_active() {
   return 1
 }
 
-stop_single_node_engines() {
-  single_node_active || { log "[info] no single-node port-8010 engine"; return 0; }
-  local pair pod dir
-  for pair in \
-    "$PNODE_MASTER:/hpfs/huawei/yfb/mtp1-dspark6-285b" \
-    "$PNODE_MASTER:/hpfs/huawei/yfb/mtp1-dspark6-285b/pnode-master" \
-    "$PNODE_WORKER:/hpfs/huawei/yfb/mtp1-dspark6-285b/pnode-worker" \
-    "$DNODE_MASTER:/hpfs/huawei/yfb/mtp1-dspark6-285b/dnode-master" \
-    "$DNODE_WORKER:/hpfs/huawei/yfb/mtp1-dspark6-285b/dnode-worker"; do
-    pod="${pair%%:*}"; dir="${pair#*:}"
-    log "stop single-node pod=$pod dir=$dir"
-    sudo env POD="$pod" DIR="$dir" bash "$HARNESS" stop || log "[warn] stop nonzero pod=$pod dir=$dir"
+any_vllm_workers() {
+  local pod
+  for pod in "${ALL_PODS[@]}"; do
+    sudo kubectl exec -n "$NS" "$pod" -- bash -lc "ps -eo args | grep -E '[v]llm serve|[E]ngineCore|[V]LLM::|[D]PCoordinator' | grep -v defunct | head -1" 2>/dev/null | grep -q . && return 0
   done
-  if single_node_active; then
-    log "[ERR] port-8010 engine still present; refusing to start PD"
-    return 1
+  return 1
+}
+
+stop_single_node_engines() {
+  if ! single_node_active; then
+    if any_vllm_workers; then
+      log "[ERR] residual vLLM workers present but no port-8010 vllm serve; inspect PIDs before starting PD"
+      return 1
+    fi
+    log "[info] no single-node port-8010 engine"
+    return 0
   fi
+  local pod i alive
+  for pod in "${ALL_PODS[@]}"; do
+    log "stop single-node port-8010 engines pod=$pod (exact vllm-serve PIDs)"
+    sudo kubectl exec -n "$NS" "$pod" -- bash -lc '
+      pids=""
+      for p in /proc/[0-9]*; do
+        pid="${p#/proc/}"
+        [ "$pid" = "$$" ] && continue
+        args="$(tr "\0" " " < "$p/cmdline" 2>/dev/null || true)"
+        case "$args" in
+          *"vllm serve"*"--port 8010"*) pids="$pids $pid" ;;
+        esac
+      done
+      if [ -n "$pids" ]; then
+        echo "stopping 8010 PIDs:$pids"
+        kill -TERM $pids 2>/dev/null || true
+      else
+        echo "no 8010 vllm serve"
+      fi
+    ' || log "[warn] exact 8010 stop nonzero pod=$pod"
+  done
+  for i in $(seq 1 60); do
+    any_vllm_workers || { log "[ok] no vLLM workers"; return 0; }
+    sleep 5
+  done
+  log "[ERR] vLLM workers still present after 300s; refusing to start PD"
+  return 1
 }
 
 stop_pd_engines_for_w() {
@@ -255,7 +282,8 @@ stop_pd_engines_for_w() {
         done
         if [ -n "$pids" ]; then
           echo "stopping PIDs under $d:$pids"
-          pids_csv="$(echo $pids | tr " " "," | sed 's/^,//;s/,$//')"
+          pids_csv="${pids// /,}"
+          pids_csv="${pids_csv#,}"
           ps -o pid,ppid,args -p "$pids_csv" 2>/dev/null | head -20
           kill -TERM $pids 2>/dev/null || true
           found="$found $pids"
@@ -298,9 +326,10 @@ stop_proxy_exact() {
     pids=""
     for p in /proc/[0-9]*; do
       pid="${p#/proc/}"
+      [ "$pid" = "$$" ] && continue
       args="$(tr "\0" " " < "$p/cmdline" 2>/dev/null || true)"
       case "$args" in
-        *load_balance_proxy_server_example.py*) pids="$pids $pid" ;;
+        *python*load_balance_proxy_server_example.py*) pids="$pids $pid" ;;
       esac
     done
     if [ -n "$pids" ]; then
@@ -360,8 +389,8 @@ start_pd_arm() {
   [[ -d "$W" && -f "$W/vllm.sh" ]] || { log "[ERR] $W missing; run prepare first"; return 1; }
   ensure_fixed_test || return 1
   log "===== start $arm: W=$W marker=$marker ====="
-  stop_single_node_engines || return 1
   stop_pd_all
+  stop_single_node_engines || return 1
   for i in $(seq 1 24); do
     local busy=0
     for pod in "${ALL_PODS[@]}"; do
