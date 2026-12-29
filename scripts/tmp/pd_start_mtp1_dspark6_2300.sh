@@ -42,7 +42,7 @@ FIXED_TEST="${FIXED_TEST:-$REPO/scripts/tmp/test_fixed_ts.py}"
 SRC_TEST="${SRC_TEST:-/hpfs/huawei/lzx/dspark-train/infer/eval-for-test/285b/dspark/ta-test/test.py}"
 
 VA_BASE="5af2620a257746abccda1870b80802ed6eb4e92a"
-VA_HYBRID="0af3f81e7e4a05172ddad285105390fe79094be7"
+VA_HYBRID="07be1460587460d7faec80a19c7496f5f1d5fdf6"
 VL_BASE="678841e0647a8d64a1402bbb3e5b6c2588ddb8da"
 VL_HYBRID="6952cbc84e6e9209a0b4f7c45d78b398a7da18ca"
 VA_BASE_BRANCH="feat/per-group-kv-pools-generic"
@@ -104,6 +104,7 @@ prepare_w_arm() {
 
   python3 - "$W" "$DRAFT" "$arm" <<'PY'
 import json
+import os
 import re
 import sys
 
@@ -134,6 +135,8 @@ def patch_template(path, is_dnode):
         raise SystemExit(f"[ERR] {path}: SfaRemoteD2HConnector found (unsupported by hybrid port)")
 
     def spec(cfg):
+        if not is_hybrid and os.environ.get("BASE_DSPARK_EAGER", "").lower() in ("1", "true", "yes", "on"):
+            cfg["enforce_eager"] = True
         cfg["method"] = "dspark"
         cfg["num_speculative_tokens"] = 7
         cfg["draft_decode_context_parallel_size"] = 1
@@ -146,7 +149,12 @@ def patch_template(path, is_dnode):
 
     def add(cfg):
         if is_hybrid:
-            cfg["mtp1_dspark6"] = {}
+            opts = {}
+            for key, env in (("dspark_cudagraph", "DSPARK_CUDAGRAPH"), ("mtp_cudagraph", "MTP_CUDAGRAPH")):
+                val = os.environ.get(env)
+                if val is not None and val != "":
+                    opts[key] = val.strip().lower() in ("1", "true", "yes", "on")
+            cfg["mtp1_dspark6"] = opts
         else:
             cfg.pop("mtp1_dspark6", None)
 
