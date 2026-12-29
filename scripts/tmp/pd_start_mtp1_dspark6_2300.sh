@@ -42,7 +42,7 @@ FIXED_TEST="${FIXED_TEST:-$REPO/scripts/tmp/test_fixed_ts.py}"
 SRC_TEST="${SRC_TEST:-/hpfs/huawei/lzx/dspark-train/infer/eval-for-test/285b/dspark/ta-test/test.py}"
 
 VA_BASE="5af2620a257746abccda1870b80802ed6eb4e92a"
-VA_HYBRID="f38930a3e1897ae7cfb3bcc68200761c83f5150e"
+VA_HYBRID="13dfcd07d0a9a0fa55af7e43fc69a4557f5e3849"
 VL_BASE="678841e0647a8d64a1402bbb3e5b6c2588ddb8da"
 VL_HYBRID="6952cbc84e6e9209a0b4f7c45d78b398a7da18ca"
 VA_BASE_BRANCH="feat/per-group-kv-pools-generic"
