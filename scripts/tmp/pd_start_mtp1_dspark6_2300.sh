@@ -271,9 +271,30 @@ stop_pd_engines_for_w() {
 stop_pd_all() {
   stop_pd_engines_for_w "$W_BASE"
   stop_pd_engines_for_w "$W_HYBRID"
-  for W in "$W_BASE" "$W_HYBRID"; do
-    [[ -d "$W" ]] && { (cd "$W" && yes y | bash proxy.sh stop) >> "$OUT_ROOT/logs/proxy_stop.log" 2>&1 || true; }
-  done
+  stop_proxy_exact
+}
+
+stop_proxy_exact() {
+  # 只停 P master pod 内命令行明确是负载均衡 proxy 的进程，按 PID 精确终止。
+  log "stop proxy in pod=$PNODE_MASTER (exact PIDs)"
+  sudo kubectl exec -n "$NS" "$PNODE_MASTER" -- bash -lc '
+    pids=""
+    for p in /proc/[0-9]*; do
+      pid="${p#/proc/}"
+      args="$(tr "\0" " " < "$p/cmdline" 2>/dev/null || true)"
+      case "$args" in
+        *load_balance_proxy_server_example.py*) pids="$pids $pid" ;;
+      esac
+    done
+    if [ -n "$pids" ]; then
+      echo "stopping proxy PIDs:$pids"
+      kill -TERM $pids 2>/dev/null || true
+      sleep 2
+      kill -KILL $pids 2>/dev/null || true
+    else
+      echo "no proxy process"
+    fi
+  ' || log "[warn] stop proxy nonzero"
 }
 
 checkout_arm() {
