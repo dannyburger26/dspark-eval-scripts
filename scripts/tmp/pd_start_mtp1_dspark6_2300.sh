@@ -406,7 +406,7 @@ start_pd_arm() {
   fi
   checkout_arm "$arm" || return 1
   touch "$marker"
-  (cd "$W" && yes y | bash vllm.sh start) >> "$OUT_ROOT/logs/vllm_start_${arm}.log" 2>&1 \
+  (cd "$W" && set +o pipefail && yes y | bash vllm.sh start) >> "$OUT_ROOT/logs/vllm_start_${arm}.log" 2>&1 \
     || log "[warn] vllm.sh start returned nonzero; engines may still be launching, checking 7100 readiness"
   for i in $(seq 1 90); do
     ok=0
@@ -439,7 +439,7 @@ start_pd_arm() {
   done
   log "[ok] $arm logs verified (P/D hybrid config: $arm)"
 
-  (cd "$W" && yes y | bash proxy.sh start) >> "$OUT_ROOT/logs/proxy_start_${arm}.log" 2>&1 || { log "[ERR] proxy.sh start failed"; return 1; }
+  (cd "$W" && set +o pipefail && yes y | bash proxy.sh start) >> "$OUT_ROOT/logs/proxy_start_${arm}.log" 2>&1 || { log "[ERR] proxy.sh start failed"; return 1; }
   ip="$(pod_ip "$PNODE_MASTER")"
   for i in $(seq 1 30); do
     [[ "$(curl -s --noproxy '*' -m 3 -o /dev/null -w '%{http_code}' "http://$ip:8000/healthcheck" 2>/dev/null)" == "200" ]] && break
