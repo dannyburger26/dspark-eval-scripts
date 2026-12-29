@@ -45,6 +45,11 @@ DIR_PW="${DIR_PW:-$BASE_DIR/pnode-worker}"
 DIR_DM="${DIR_DM:-$BASE_DIR/dnode-master}"
 DIR_DW="${DIR_DW:-$BASE_DIR/dnode-worker}"
 OLD_DIR_PM="${OLD_DIR_PM:-$BASE_DIR}"
+TAG_PREFIX="${TAG_PREFIX:-}"
+TAG_BASE_C1="${TAG_PREFIX}base_c1_160"
+TAG_HYBRID_C1="${TAG_PREFIX}hybrid_c1_160"
+TAG_BASE_C100="${TAG_PREFIX}base_c100_160"
+TAG_HYBRID_C100="${TAG_PREFIX}hybrid_c100_160"
 
 mkdir -p "$BASE_DIR/logs" "$DIR_PM" "$DIR_PW" "$DIR_DM" "$DIR_DW"
 LOG="$BASE_DIR/logs/run_4pod_160_$(date +%Y%m%d_%H%M%S).log"
@@ -173,10 +178,10 @@ run_replay() {
 
 replay_all() {
   local p1 p2 p3 p4 r1 r2 r3 r4
-  run_replay "$PNODE_MASTER" "$DIR_PM" base_c1_160 1 & p1=$!
-  run_replay "$PNODE_WORKER" "$DIR_PW" hybrid_c1_160 1 & p2=$!
-  run_replay "$DNODE_MASTER" "$DIR_DM" base_c100_160 100 & p3=$!
-  run_replay "$DNODE_WORKER" "$DIR_DW" hybrid_c100_160 100 & p4=$!
+  run_replay "$PNODE_MASTER" "$DIR_PM" "$TAG_BASE_C1" 1 & p1=$!
+  run_replay "$PNODE_WORKER" "$DIR_PW" "$TAG_HYBRID_C1" 1 & p2=$!
+  run_replay "$DNODE_MASTER" "$DIR_DM" "$TAG_BASE_C100" 100 & p3=$!
+  run_replay "$DNODE_WORKER" "$DIR_DW" "$TAG_HYBRID_C100" 100 & p4=$!
   wait "$p1"; r1=$?
   wait "$p2"; r2=$?
   wait "$p3"; r3=$?
@@ -188,19 +193,19 @@ replay_all() {
 summarize() {
   local f
   for f in \
-    "$DIR_PM/logs/replay_base_c1_160.log" \
-    "$DIR_PW/logs/replay_hybrid_c1_160.log" \
-    "$DIR_DM/logs/replay_base_c100_160.log" \
-    "$DIR_DW/logs/replay_hybrid_c100_160.log"; do
+    "$DIR_PM/logs/replay_${TAG_BASE_C1}.log" \
+    "$DIR_PW/logs/replay_${TAG_HYBRID_C1}.log" \
+    "$DIR_DM/logs/replay_${TAG_BASE_C100}.log" \
+    "$DIR_DW/logs/replay_${TAG_HYBRID_C100}.log"; do
     echo "==== $f ===="
     grep -hE 'Δaccepted|per-position' "$f" 2>/dev/null || tail -n 20 "$f" 2>/dev/null || true
   done
   echo "==== reports ===="
   for f in \
-    "$DIR_PM"/runs/base_c1_160/teleagi_benchmark_report_*.md \
-    "$DIR_PW"/runs/hybrid_c1_160/teleagi_benchmark_report_*.md \
-    "$DIR_DM"/runs/base_c100_160/teleagi_benchmark_report_*.md \
-    "$DIR_DW"/runs/hybrid_c100_160/teleagi_benchmark_report_*.md; do
+    "$DIR_PM"/runs/"$TAG_BASE_C1"/teleagi_benchmark_report_*.md \
+    "$DIR_PW"/runs/"$TAG_HYBRID_C1"/teleagi_benchmark_report_*.md \
+    "$DIR_DM"/runs/"$TAG_BASE_C100"/teleagi_benchmark_report_*.md \
+    "$DIR_DW"/runs/"$TAG_HYBRID_C100"/teleagi_benchmark_report_*.md; do
     [[ -f "$f" ]] || continue
     echo "== $f"
     grep -hE '成功请求数|失败请求数|总耗时|总输出 Tokens 数|打字率 \(Typing Speed\)|OTPS|TTFT' "$f" | head -12
