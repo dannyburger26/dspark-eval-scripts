@@ -62,3 +62,5 @@
 - 若改用 mxfp4 权重 `/hpfs/huawei/yl/model/285b_indexshare_mtp-mxfp4-wq_b`（169.5 GB，dense 11.70 GB / experts 157.77 GB）并要 950 的 4 卡/节点原样：P `tp=1, pcp=4, dp=1`（EP=4）、D `dp=4, tp=1, pcp=1`（EP=4），每卡约 47.63 GiB；需加 `--quantization ascend`，并另写 4 卡版本的启动脚本（当前脚本默认 16 卡）。
 
 - **HCCL_OP_EXPANSION_MODE 不要用 CCU_SCHED**：那是 950 配置的值；A3（Atlas A3）上会报 `Config_Error_Invalid_Environment_Variable(EI0001): Value CCU_SCHED for environment variable HCCL_OP_EXPANSION_MODE is invalid. Expected value: Atlas A3: AI_CPU | AIV`，随后 `hcclGetRootInfo ... parameter error`、`WorkerProc initialization failed`。脚本已删除该 export，用默认值即可（A3 旧配置也没设它）。
+
+- **必须 `unset LOCAL_RANK`**：这些 pod 的容器环境里预先有 `LOCAL_RANK='0,1,...,15'`（逗号列表），vLLM 的 `envs.py` 会 `int(os.environ.get("LOCAL_RANK","0"))` → 报 `ValueError: invalid literal for int() with base 10: '0,1,...,15'`（P 每个 Worker_PCPx_EPx 都在 model load 后挂在 `enable_envs_cache()`）。两个脚本已在 `source set_env.sh` 后 `unset LOCAL_RANK`（与旧 start.sh 做法一致）。

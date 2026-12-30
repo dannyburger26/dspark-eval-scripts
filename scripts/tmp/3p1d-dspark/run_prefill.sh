@@ -4,6 +4,7 @@
 # 用法（pod 内，由 start_3p1d.sh 调起）：bash run_prefill.sh
 set -uo pipefail
 source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
+unset LOCAL_RANK
 
 TP="${TP:-1}"
 PCP="${PCP:-16}"
