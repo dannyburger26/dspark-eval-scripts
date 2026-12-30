@@ -240,7 +240,7 @@ stop_everything() {
 check_pg_env_in_pods() {
   local want="$1" pod out ok=1
   for pod in "${ALL_PODS[@]}"; do
-    out="$(sudo kubectl exec -n "$NS" "$pod" -- bash -lc 'for p in /proc/[0-9]*; do a="$(tr "\0" " " < "$p/cmdline" 2>/dev/null || true)"; case "$a" in *"vllm serve"*) echo "$(tr "\0" "\n" < "$p/environ" 2>/dev/null | grep "^VLLM_PER_GROUP_KV_POOLS=" || echo "VLLM_PER_GROUP_KV_POOLS=<unset>")"; break;; esac; done' 2>/dev/null | tr -d '\r')"
+    out="$(sudo kubectl exec -n "$NS" "$pod" -- bash -lc 'for p in /proc/[0-9]*; do pid="${p#/proc/}"; [ "$pid" = "$$" ] && continue; a="$(tr "\0" " " < "$p/cmdline" 2>/dev/null || true)"; case "$a" in *"/vllm serve "*) echo "$(tr "\0" "\n" < "$p/environ" 2>/dev/null | grep "^VLLM_PER_GROUP_KV_POOLS=" || echo "VLLM_PER_GROUP_KV_POOLS=<unset>")"; break;; esac; done' 2>/dev/null | tr -d '\r')"
     log "  env $pod: ${out:-<no vllm serve found>}"
     if [[ "$want" == 1 ]]; then
       [[ "$out" == *"VLLM_PER_GROUP_KV_POOLS=1"* ]] || { log "[ERR] pod=$pod expected VLLM_PER_GROUP_KV_POOLS=1 in vllm serve environ"; ok=0; }
