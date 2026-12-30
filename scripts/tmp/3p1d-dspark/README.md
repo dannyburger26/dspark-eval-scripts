@@ -18,7 +18,7 @@
   - P（tp=1, pcp=16）：`parallel.py` 要求 `pcp>1` 时 DCP ∈ {1, pcp, tp*pcp}，这里只能取 1 或 16，本脚本取默认 1（与 950 一致）；
   - D（tp=1, pcp=1）：`tp % dcp == 0` → 只能 dcp=1，传 16 会直接报错。
 - **不要设 `--kv-cache-memory`**：改用 `--gpu-memory-utilization`（0.93/0.96），由 vLLM 按剩余显存算 KV（权重 47.36 GiB，剩 ~16.6 GiB 要放 draft/KV/激活/图捕获；如果起不来先看日志的 Initial free memory）。
-- KV transfer：`MooncakeConnectorV2`（A3 代码/当前配置：P `kv_producer` kv_port 30000 engine_id 0；D `kv_consumer` kv_port 35000 engine_id 1）；`prefill.dp_size=3, tp_size=1`、`decode.dp_size=16, tp_size=1`（与 950 的写法对应；本分支 V2 的 connector 实际不读这两个字段）。950 的 V1+`AscendStoreConnector` memcache 未带（A3 无 memcache_hybrid/MMC）。
+- KV transfer：`MooncakeConnectorV2`（A3 代码/当前配置：P `kv_producer` kv_port 30000 engine_id 0；D `kv_consumer` kv_port 35000 engine_id 1）；`prefill: {"dp_size": 1, "tp_size": 1}`、`decode: {"dp_size": 16, "tp_size": 1}`。**注意**：vllm-ascend 的 `check_kv_extra_config`（`vllm_ascend/utils.py:1854-1881`）要求：kv_producer 的 `prefill.dp_size/tp_size` 必须等于本 P 引擎自己的 dp/tp（这里是 1/1）；kv_consumer 的 `decode.dp_size/tp_size` 必须等于本 D 引擎自己的 dp/tp（这里是 16/1）。不能在 P 的 prefill 里写 3，否则启动报 `KV transfer 'prefill' config has a conflicting data parallel size. Expected 1, but got 3.`950 的 V1+`AscendStoreConnector` memcache 未带（A3 无 memcache_hybrid/MMC）。
 
 ## 与 950 的对应/差异
 
