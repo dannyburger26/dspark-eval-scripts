@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# A5(950) 仿真 3P1D — P 节点（P pod 内由 start_3p1d.sh 调起）
+# 拓扑：每 P pod 1 个实例，16 卡全用，tp=4, pcp=4, dp=1, EP=16
+# 臂：ARM=mtp（基础镜像代码 006059699）或 ARM=dspark（per-group 代码 b2a9d314b）
+set -uo pipefail
+source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
+unset LOCAL_RANK
+
+ARM="${ARM:-dspark}"
+TP="${TP:-4}"
+PCP="${PCP:-4}"
+DP="${DP:-1}"
+PORT="${PORT:-7100}"
+KV_PORT="${KV_PORT:-40200}"
+ENGINE_ID="${ENGINE_ID:-2}"
+DECODE_DP="${DECODE_DP:-4}"
+DEPLOY="${DEPLOY:-$(cd "$(dirname "$0")" && pwd)}"
+POD_IP="${POD_IP:-$(hostname -i 2>/dev/null | awk '{print $1}')}"
+[[ -n "$POD_IP" ]] || POD_IP="$(ip -4 -o addr show 2>/dev/null | awk '{split($4,a,"/"); if (a[1] !~ /^127\./) {print a[1]; exit}}')"
+NIC_NAME="${NIC_NAME:-eno0}"
+WEIGHTS="${WEIGHTS:-/hpfs/huawei/yl/model/285b_indexshare_mtp-mxfp4-wq_b}"
+DRAFT_MODEL="${DRAFT_MODEL:-/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/checkpoints/checkpoint_best}"
+SERVED_MODEL="${SERVED_MODEL:-xing4_285b}"
+QUANTIZATION="${QUANTIZATION:-ascend}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
+
+if [[ "$ARM" == "mtp" ]]; then
+  GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.92}"
+  MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
+  HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-8192}"
+  BLOCK_SIZE="${BLOCK_SIZE:-32}"
+  KV_DTYPE="${KV_DTYPE:-fp8}"
+  INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-fp8}"
+  SPEC_CFG='{"method": "mtp", "num_speculative_tokens": 5, "enforce_eager": true}'
+else
+  GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.93}"
+  MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
+  HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-8192}"
+  BLOCK_SIZE="${BLOCK_SIZE:-128}"
+  KV_DTYPE="${KV_DTYPE:-}"
+  INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-}"
+  SPEC_CFG="{\"method\": \"dspark\", \"num_speculative_tokens\": 7, \"draft_decode_context_parallel_size\": 1, \"model\": \"${DRAFT_MODEL}\"}"
+fi
+LOG_DIR="${LOG_DIR:-$DEPLOY/logs}"
+mkdir -p "$LOG_DIR"
+LOG_FILE="$LOG_DIR/prefill_${POD_IP}_${PORT}.log"
+
+export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}"
+export HCCL_IF_IP="$POD_IP"
+export GLOO_SOCKET_IFNAME="$NIC_NAME"
+export TP_SOCKET_IFNAME="$NIC_NAME"
+export HCCL_SOCKET_IFNAME="$NIC_NAME"
+export HCCL_EXEC_TIMEOUT=3600
+export HCCL_CONNECT_TIMEOUT=3600
+export HCCL_BUFFSIZE="$HCCL_BUFFSIZE"
+export HCCL_ALGO=level0:fullmesh
+export TASK_QUEUE_ENABLE=1
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=10
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_USE_FASTOKENS=1
+export VLLM_USE_RUST_FRONTEND=0
+export VLLM_SERVER_DEV_MODE=1
+export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export VLLM_ENGINE_READY_TIMEOUT_S=1800
+export PYTHONHASHSEED=0
+export XING4_0_PLUGIN_OVERRIDE=1
+export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-HND}"
+export PYTHONPATH="/vllm-workspace/vllm-ascend:/vllm-workspace/vllm:${PYTHONPATH:-}"
+
+if [[ "$ARM" == "dspark" ]]; then
+  export VLLM_ASCEND_FUSE_SFA_DCP_METADATA="${VLLM_ASCEND_FUSE_SFA_DCP_METADATA:-1}"
+  export VLLM_PER_GROUP_KV_POOLS="${VLLM_PER_GROUP_KV_POOLS:-1}"
+  export VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN="${VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN:-65536}"
+  export VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE="${VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE:-0.5}"
+else
+  unset VLLM_ASCEND_FUSE_SFA_DCP_METADATA VLLM_PER_GROUP_KV_POOLS VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE
+fi
+
+KV_CFG="{
+  \"kv_connector\": \"MooncakeConnectorV2\",
+  \"kv_role\": \"kv_producer\",
+  \"kv_port\": \"${KV_PORT}\",
+  \"engine_id\": \"${ENGINE_ID}\",
+  \"kv_connector_extra_config\": {
+    \"prefill\": {\"dp_size\": ${DP}, \"tp_size\": ${TP}},
+    \"decode\": {\"dp_size\": ${DECODE_DP}, \"tp_size\": ${TP}}
+  }
+}"
+
+QUANT_ARGS=()
+if [[ -n "$QUANTIZATION" ]]; then QUANT_ARGS+=(--quantization "$QUANTIZATION"); fi
+KV_ARGS=()
+if [[ -n "$KV_DTYPE" ]]; then KV_ARGS+=(--kv-cache-dtype "$KV_DTYPE"); fi
+ATTN_ARGS=()
+if [[ -n "$INDEXER_KV_DTYPE" ]]; then ATTN_ARGS+=(--attention-config "{\"indexer_kv_dtype\": \"${INDEXER_KV_DTYPE}\"}"); fi
+
+# 950 MTP5 与 DSpark 的 P additional-config 相同
+ADD_CFG='{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "enable_mlapo": true, "enable_shared_expert_dp": true, "enable_fused_mc2": 1, "ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": true, "enable_super_kernel": true}, "scheduler_config": {"recompute_scheduler_enable": true}}'
+
+cd "$DEPLOY" || exit 1
+echo "[P] arm=$ARM ip=$POD_IP nic=$NIC_NAME tp=$TP pcp=$PCP dp=$DP ep=$((TP*PCP*DP)) port=$PORT weights=$WEIGHTS quantization='${QUANTIZATION}' kv_dtype='${KV_DTYPE}' indexer_kv_dtype='${INDEXER_KV_DTYPE}' kv_cache_layout=$VLLM_KV_CACHE_LAYOUT max_model_len=$MAX_MODEL_LEN max_num_batched_tokens=$MAX_NUM_BATCHED_TOKENS max_num_seqs=$MAX_NUM_SEQS block_size=$BLOCK_SIZE hccl_buffsize=$HCCL_BUFFSIZE gpu_mem_util=$GPU_MEM_UTIL per_group=${VLLM_PER_GROUP_KV_POOLS:-0} log=$LOG_FILE" >> "$LOG_FILE"
+
+nohup vllm serve "$WEIGHTS" \
+  --host "$POD_IP" \
+  --port "$PORT" \
+  --tensor-parallel-size "$TP" \
+  --prefill-context-parallel-size "$PCP" \
+  --enable-expert-parallel \
+  --seed 1024 \
+  --served-model-name "$SERVED_MODEL" \
+  --max-model-len "$MAX_MODEL_LEN" \
+  --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" \
+  --max-num-seqs "$MAX_NUM_SEQS" \
+  --block-size "$BLOCK_SIZE" \
+  --enable-prefix-caching \
+  --trust-remote-code \
+  "${QUANT_ARGS[@]}" \
+  "${KV_ARGS[@]}" \
+  "${ATTN_ARGS[@]}" \
+  --enforce-eager \
+  --gpu-memory-utilization "$GPU_MEM_UTIL" \
+  --speculative-config "$SPEC_CFG" \
+  --additional-config "$ADD_CFG" \
+  --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 128}' \
+  --uvicorn-log-level error \
+  --reasoning-parser xing4_0 \
+  --enable-auto-tool-choice \
+  --tool-call-parser xing4_0 \
+  --chat-template "${WEIGHTS}/chat_template.jinja" \
+  --tokenizer-mode hf \
+  --enable-prompt-tokens-details \
+  --kv-transfer-config "$KV_CFG" \
+  >> "$LOG_FILE" 2>&1 < /dev/null &
+echo "started P arm=$ARM port=$PORT pid=$! log=$LOG_FILE"
