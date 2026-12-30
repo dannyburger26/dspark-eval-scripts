@@ -9,7 +9,7 @@ unset LOCAL_RANK
 ARM="${ARM:-dspark}"
 DP="${DP:-1}"
 TP="${TP:-16}"
-DCP="${DCP:-16}"
+DCP="${DCP:-1}"
 CP_INTERLEAVE="${CP_INTERLEAVE:-128}"
 PORT_BASE="${PORT_BASE:-7600}"
 DP_RPC_PORT="${DP_RPC_PORT:-12362}"
@@ -76,7 +76,7 @@ export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export VLLM_ENGINE_READY_TIMEOUT_S=1800
 export PYTHONHASHSEED=0
 export XING4_0_PLUGIN_OVERRIDE=1
-export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-BLHNC}"
+export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-HND}"
 export PYTHONPATH="/vllm-workspace/vllm-ascend:/vllm-workspace/vllm:${PYTHONPATH:-}"
 
 if [[ "$ARM" == "dspark" ]]; then
@@ -98,6 +98,9 @@ KV_CFG="{
     \"decode\": {\"dp_size\": ${DP}, \"tp_size\": ${TP}}
   }
 }"
+
+DCP_ARGS=()
+if [[ "$DCP" -gt 1 ]]; then DCP_ARGS+=(--decode-context-parallel-size "$DCP" --cp-kv-cache-interleave-size "$CP_INTERLEAVE"); fi
 
 QUANT_ARGS=()
 if [[ -n "$QUANTIZATION" ]]; then QUANT_ARGS+=(--quantization "$QUANTIZATION"); fi
@@ -122,8 +125,7 @@ for r in $(seq 0 $((DP - 1))); do
     "${DP_ARGS[@]}" \
     --tensor-parallel-size "$TP" \
     --prefill-context-parallel-size 1 \
-    --decode-context-parallel-size "$DCP" \
-    --cp-kv-cache-interleave-size "$CP_INTERLEAVE" \
+    "${DCP_ARGS[@]}" \
     --enable-expert-parallel \
     --seed 1024 \
     --served-model-name "$SERVED_MODEL" \

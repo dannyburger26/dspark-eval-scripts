@@ -1,8 +1,8 @@
 # A5(950) 仿真 3P1D：MTP5 vs DSpark（tp=4/pcp=4，并发 64）
 
 > 目标：在 A3 4 节点（每 pod 16 卡）上按下面拓扑对比 MTP5 与 DSpark，模拟 A5(950) 的部署形态：
-> - **P**：3 个 pod，每 pod 1 个实例，16 卡全用 → `tp=4, pcp=4, dp=1, dcp=16`，EP=16，端口 7100。
-> - **D**：1 个 pod，1 个引擎，16 卡全用 → `tp=16, dp=1, pcp=1, dcp=16`，EP=16，端口 7600，DP RPC 12362。
+> - **P**：3 个 pod，每 pod 1 个实例，16 卡全用 → `tp=4, pcp=4, dp=1, dcp=1`，EP=16，端口 7100。
+> - **D**：1 个 pod，1 个引擎，16 卡全用 → `tp=16, dp=1, pcp=1, dcp=1`，EP=16，端口 7600，DP RPC 12362。
 > - 并发：引擎 `max_num_seqs=64`，回放 `CONCURRENT=64`。
 > - 代码：**MTP 用基础镜像代码（vllm-ascend `006059699` / vllm `0d296ae037`）**；**DSpark 用 per-group 之后的代码（vllm-ascend `5af2620a2` / vllm `678841e064`（feat 分支纯 DSpark 基线））**。四个 pod 的基础镜像是同一个 `vllm-ascend:vllm_v0.35.0_ascend_main_v2`；所谓“换镜像”在不用删 pod 的前提下等价于在 4 个 pod 内 `git fetch + git checkout -f` 到对应 commit（`deploy_code.sh` 完成）。
 
@@ -25,7 +25,7 @@
 |---|---|---|
 | 权重（BF16，未量化） | `/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindex_kv_share_1m_8_261207_5000_hf` | 同左 |
 | 量化 | 无（不传 `--quantization`；A3 用不了 mxfp4） | 同左 |
-| max_model_len | **262144**（D/P 都 DCP=16 切 KV，BF16 可放下） | **262144**（同左） |
+| max_model_len | **262144**（无 DCP，靠 D TP16 摊薄权重） | **262144**（同左） |
 | max_num_seqs | 64 | 64 |
 | speculative | `{"method":"mtp","num_speculative_tokens":5,"enforce_eager":true}` | `{"method":"dspark","num_speculative_tokens":7,"draft_decode_context_parallel_size":1,"model":"<1221 checkpoint_best>"}` |
 | KV dtype | **不传（BF16 KV）**：A3 不支持 FP8_ATTENTION，`vllm_ascend/platform.py` 会 assert；950 的 fp8 KV 只能 A5 用 | 不传（默认 BF16 KV，同 950 DSpark） |
@@ -34,14 +34,14 @@
 | per-group / FUSE | 均关 | `VLLM_PER_GROUP_KV_POOLS=1`、`PROMPT_LEN=65536`、`DEMAND_SCALE=0.5`、`VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1` |
 | P gpu util | 0.92 | 0.93 |
 | D gpu util | 0.98 | 0.98 |
-| P max-num-batched-tokens | **8192**（A3 默认，可用 `P_MAX_NUM_BATCHED_TOKENS=16384` 覆盖） | **8192**（同上） |
+| P max-num-batched-tokens | **4096**（A3 无 DCP 时省显存；可覆盖） | **4096**（同上） |
 | D max-num-batched-tokens | 1024 | 1024 |
-| P HCCL_BUFFSIZE | **8192 MB**（A3 默认；EP16 下需比 A5 的 2048 大） | **8192 MB** |
+| P HCCL_BUFFSIZE | **4096 MB**（A3 默认；给 KV 腾空间） | **4096 MB** |
 | D HCCL_BUFFSIZE | **2560 MB** | **2560 MB**（DSpark K7/EP16 实测需 2240 MB） |
 | D additional-config | `enable_cpu_binding / multistream_overlap_shared_expert / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / recompute_scheduler_enable / ascend_compilation_config{npugraph_ex,static_kernel,super_kernel}` | `enable_cpu_binding / multistream_overlap_shared_expert / recompute_scheduler_enable / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / ascend_compilation_config{npugraph_ex}` |
 | D cudagraph capture sizes | `[1,2,3,4,8,16,32,60,64]` FULL_DECODE_ONLY | `[7,8,14,16,21,24,28,32,35,42,48,56,64,70,96,98,128,133,192,196,256,259,385,448,512]` FULL_DECODE_ONLY |
 
-> `VLLM_KV_CACHE_LAYOUT=BLHNC`：DCP16 要求 block-outer 布局（valid layouts: BLNHC/BLHNC），HND alias LBHNC 不满足；BLHNC 即 block-outer 的 HND，Mooncake base_worker 接受 `LBHNC/HND/BLHNC`。
+> `VLLM_KV_CACHE_LAYOUT=HND`：无 DCP（DCP=1），TP=16 的 DSpark draft GQA 每 rank 1 个 KV head、P TP4 每 rank 4 个 KV head，HND 走向量化的 head 分片路径；MTP MLA 在 HND 下字节等价。
 
 ## 和 950(A5) 原配置的已知差异（模拟口径要记住）
 

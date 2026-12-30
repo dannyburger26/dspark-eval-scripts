@@ -15,7 +15,7 @@ KV_PORT="${KV_PORT:-40200}"
 ENGINE_ID="${ENGINE_ID:-2}"
 DECODE_DP="${DECODE_DP:-1}"
 DECODE_TP="${DECODE_TP:-16}"
-DCP="${DCP:-16}"
+DCP="${DCP:-1}"
 CP_INTERLEAVE="${CP_INTERLEAVE:-128}"
 DEPLOY="${DEPLOY:-$(cd "$(dirname "$0")" && pwd)}"
 POD_IP="${POD_IP:-$(hostname -i 2>/dev/null | awk '{print $1}')}"
@@ -30,16 +30,16 @@ MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
 
 if [[ "$ARM" == "mtp" ]]; then
   GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.92}"
-  MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
-  HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-8192}"
+  MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
+  HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-4096}"
   BLOCK_SIZE="${BLOCK_SIZE:-128}"
   KV_DTYPE="${KV_DTYPE:-}"
   INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-}"
   SPEC_CFG='{"method": "mtp", "num_speculative_tokens": 5, "enforce_eager": true}'
 else
   GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.93}"
-  MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
-  HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-8192}"
+  MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
+  HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-4096}"
   BLOCK_SIZE="${BLOCK_SIZE:-128}"
   KV_DTYPE="${KV_DTYPE:-}"
   INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-}"
@@ -73,7 +73,7 @@ export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export VLLM_ENGINE_READY_TIMEOUT_S=1800
 export PYTHONHASHSEED=0
 export XING4_0_PLUGIN_OVERRIDE=1
-export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-BLHNC}"
+export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-HND}"
 export PYTHONPATH="/vllm-workspace/vllm-ascend:/vllm-workspace/vllm:${PYTHONPATH:-}"
 
 if [[ "$ARM" == "dspark" ]]; then
@@ -96,6 +96,9 @@ KV_CFG="{
   }
 }"
 
+DCP_ARGS=()
+if [[ "$DCP" -gt 1 ]]; then DCP_ARGS+=(--decode-context-parallel-size "$DCP" --cp-kv-cache-interleave-size "$CP_INTERLEAVE"); fi
+
 QUANT_ARGS=()
 if [[ -n "$QUANTIZATION" ]]; then QUANT_ARGS+=(--quantization "$QUANTIZATION"); fi
 KV_ARGS=()
@@ -114,8 +117,7 @@ nohup vllm serve "$WEIGHTS" \
   --port "$PORT" \
   --tensor-parallel-size "$TP" \
   --prefill-context-parallel-size "$PCP" \
-  --decode-context-parallel-size "$DCP" \
-  --cp-kv-cache-interleave-size "$CP_INTERLEAVE" \
+  "${DCP_ARGS[@]}" \
   --enable-expert-parallel \
   --seed 1024 \
   --served-model-name "$SERVED_MODEL" \
