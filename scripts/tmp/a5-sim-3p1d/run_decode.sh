@@ -18,17 +18,17 @@ DEPLOY="${DEPLOY:-$(cd "$(dirname "$0")" && pwd)}"
 POD_IP="${POD_IP:-$(hostname -i 2>/dev/null | awk '{print $1}')}"
 [[ -n "$POD_IP" ]] || POD_IP="$(ip -4 -o addr show 2>/dev/null | awk '{split($4,a,"/"); if (a[1] !~ /^127\./) {print a[1]; exit}}')"
 NIC_NAME="${NIC_NAME:-eno0}"
-WEIGHTS="${WEIGHTS:-/hpfs/huawei/yl/model/285b_indexshare_mtp-mxfp4-wq_b}"
+WEIGHTS="${WEIGHTS:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindex_kv_share_1m_8_261207_5000_hf}"
 DRAFT_MODEL="${DRAFT_MODEL:-/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/checkpoints/checkpoint_best}"
 SERVED_MODEL="${SERVED_MODEL:-xing4_285b}"
-QUANTIZATION="${QUANTIZATION:-ascend}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
+QUANTIZATION="${QUANTIZATION:-}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-196608}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
 
 if [[ "$ARM" == "mtp" ]]; then
   GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.96}"
   MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-1024}"
-  HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-3072}"
+  HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-2560}"
   BLOCK_SIZE="${BLOCK_SIZE:-128}"
   KV_DTYPE="${KV_DTYPE:-fp8}"
   INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-fp8}"
@@ -36,9 +36,9 @@ if [[ "$ARM" == "mtp" ]]; then
   CAPTURE_SIZES='[1, 2, 3, 4, 8, 16, 32, 60, 64]'
   ADD_CFG='{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "enable_mlapo": true, "enable_shared_expert_dp": true, "enable_fused_mc2": 1, "ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": true, "enable_super_kernel": true}, "scheduler_config": {"recompute_scheduler_enable": true}}'
 else
-  GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.96}"
+  GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.97}"
   MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-1024}"
-  HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-3072}"
+  HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-2560}"
   BLOCK_SIZE="${BLOCK_SIZE:-128}"
   KV_DTYPE="${KV_DTYPE:-}"
   INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-}"

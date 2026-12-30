@@ -23,9 +23,9 @@
 
 | 项 | MTP5（基础镜像） | DSpark（feat 5af2620a2） |
 |---|---|---|
-| 权重 | `/hpfs/huawei/yl/model/285b_indexshare_mtp-mxfp4-wq_b` | 同左 |
-| 量化 | `--quantization ascend` | 同左 |
-| max_model_len | 262144 | 262144 |
+| 权重（BF16，未量化） | `/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindex_kv_share_1m_8_261207_5000_hf` | 同左 |
+| 量化 | 无（不传 `--quantization`；A3 用不了 mxfp4） | 同左 |
+| max_model_len | **196608**（A3 BF16 默认；可用 `MAX_MODEL_LEN` 覆盖） | **196608**（同左） |
 | max_num_seqs | 64 | 64 |
 | speculative | `{"method":"mtp","num_speculative_tokens":5,"enforce_eager":true}` | `{"method":"dspark","num_speculative_tokens":7,"draft_decode_context_parallel_size":1,"model":"<1221 checkpoint_best>"}` |
 | KV dtype | `--kv-cache-dtype fp8` + `--attention-config '{"indexer_kv_dtype":"fp8"}'` | 不传（默认 BF16 KV，同 950 DSpark） |
@@ -33,11 +33,11 @@
 | prefix caching | 开 | 开 |
 | per-group / FUSE | 均关 | `VLLM_PER_GROUP_KV_POOLS=1`、`PROMPT_LEN=65536`、`DEMAND_SCALE=0.5`、`VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1` |
 | P gpu util | 0.92 | 0.93 |
-| D gpu util | 0.96 | 0.96 |
+| D gpu util | 0.96 | 0.97 |
 | P max-num-batched-tokens | **8192**（A3 默认，可用 `P_MAX_NUM_BATCHED_TOKENS=16384` 覆盖） | **8192**（同上） |
 | D max-num-batched-tokens | 1024 | 1024 |
 | P HCCL_BUFFSIZE | **8192 MB**（A3 默认；EP16 下需比 A5 的 2048 大） | **8192 MB** |
-| D HCCL_BUFFSIZE | **3072 MB**（DSpark K7/EP16 实测需 2240 MB） | **3072 MB** |
+| D HCCL_BUFFSIZE | **2560 MB** | **2560 MB**（DSpark K7/EP16 实测需 2240 MB） |
 | D additional-config | `enable_cpu_binding / multistream_overlap_shared_expert / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / recompute_scheduler_enable / ascend_compilation_config{npugraph_ex,static_kernel,super_kernel}` | `enable_cpu_binding / multistream_overlap_shared_expert / recompute_scheduler_enable / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / ascend_compilation_config{npugraph_ex}` |
 | D cudagraph capture sizes | `[1,2,3,4,8,16,32,60,64]` FULL_DECODE_ONLY | `[7,8,14,16,21,24,28,32,35,42,48,56,64,70,96,98,128,133,192,196,256,259,385,448,512]` FULL_DECODE_ONLY |
 
@@ -45,10 +45,11 @@
 
 ## 和 950(A5) 原配置的已知差异（模拟口径要记住）
 
-1. **没有 AscendStoreConnector/memcache**：A3 容器没有 `memcache_hybrid`/MMC 配置，连接器只用 `MooncakeConnectorV2`（没有 950 的 `MultiConnector` + layerwise KV offload）。
-2. **HCCL_BUFFSIZE 和 P max-num-batched-tokens**：950 是 P 16384 + HCCL 2048（A5 96GB）；A3 是 64GB 且 EP16 的 `moe_distribute_dispatch_v2` 窗口按 EP 总 token 放大，默认先用 P 8192 + HCCL 8192MB。要完全贴 950 的 16384 可尝试 `P_MAX_NUM_BATCHED_TOKENS=16384 P_HCCL_BUFFSIZE=12288`，但可能 OOM/窗口断言，不行就回默认。
-3. **A3 是 64GB 卡、eno0**，A5(950DT) 是 96GB 卡、bond4；绝对数值不可直接等同，重点看 MTP/DSpark 在同一 A3 拓扑下的相对差。
-4. 950 MTP5 的 `P block-size=32 / D=128` 与 `fp8 KV` 原样保留；如果 A3 基础镜像不支持 fp8 KV，会回退为同样的 BF16 KV（需看日志确认）。
+1. **权重是 BF16 而非 A5 的 mxfp4**：BF16 在 TP4/EP16 下每卡权重约 36.13 GiB（mxfp4 约 11.9 GiB），KV 余量小很多；`max_model_len` 默认先用 196608。若 262144 能放下可用 `MAX_MODEL_LEN=262144` 覆盖；若启动报 KV 不足，日志会给出 `estimated maximum model length`，按那个值向下取整设 `MAX_MODEL_LEN`（例如 131072）。
+2. **没有 AscendStoreConnector/memcache**：A3 容器没有 `memcache_hybrid`/MMC 配置，连接器只用 `MooncakeConnectorV2`（没有 950 的 `MultiConnector` + layerwise KV offload）。
+3. **HCCL_BUFFSIZE 和 P max-num-batched-tokens**：950 是 P 16384 + HCCL 2048（A5 96GB）；A3 是 64GB 且 EP16 的 `moe_distribute_dispatch_v2` 窗口按 EP 总 token 放大，默认先用 P 8192 + HCCL 8192MB。要完全贴 950 的 16384 可尝试 `P_MAX_NUM_BATCHED_TOKENS=16384 P_HCCL_BUFFSIZE=12288`，但可能 OOM/窗口断言，不行就回默认。
+4. **A3 是 64GB 卡、eno0**，A5(950DT) 是 96GB 卡、bond4；绝对数值不可直接等同，重点看 MTP/DSpark 在同一 A3 拓扑下的相对差。
+5. 950 MTP5 的 `P block-size=32 / D=128` 与 `fp8 KV` 原样保留；如果 A3 基础镜像不支持 fp8 KV，给 MTP 传 `P_KV_DTYPE=auto D_KV_DTYPE=auto P_INDEXER_KV_DTYPE=auto D_INDEXER_KV_DTYPE=auto` 回退 BF16 KV（需看日志确认）。
 
 ## 执行步骤（服务器，全部单行）
 
