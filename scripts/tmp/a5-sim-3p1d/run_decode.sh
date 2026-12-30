@@ -9,7 +9,7 @@ unset LOCAL_RANK
 ARM="${ARM:-dspark}"
 DP="${DP:-1}"
 TP="${TP:-16}"
-DCP="${DCP:-1}"
+DCP="${DCP:-16}"
 CP_INTERLEAVE="${CP_INTERLEAVE:-128}"
 PORT_BASE="${PORT_BASE:-7600}"
 DP_RPC_PORT="${DP_RPC_PORT:-12362}"
@@ -76,7 +76,7 @@ export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export VLLM_ENGINE_READY_TIMEOUT_S=1800
 export PYTHONHASHSEED=0
 export XING4_0_PLUGIN_OVERRIDE=1
-export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-HND}"
+export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-BLHNC}"
 export PYTHONPATH="/vllm-workspace/vllm-ascend:/vllm-workspace/vllm:${PYTHONPATH:-}"
 
 if [[ "$ARM" == "dspark" ]]; then

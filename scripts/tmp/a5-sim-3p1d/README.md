@@ -1,8 +1,8 @@
 # A5(950) 仿真 3P1D：MTP5 vs DSpark（tp=4/pcp=4，并发 64）
 
 > 目标：在 A3 4 节点（每 pod 16 卡）上按下面拓扑对比 MTP5 与 DSpark，模拟 A5(950) 的部署形态：
-> - **P**：3 个 pod，每 pod 1 个实例，16 卡全用 → `tp=4, pcp=4, dp=1, dcp=1`，EP=16，端口 7100。
-> - **D**：1 个 pod，1 个引擎，16 卡全用 → `tp=16, dp=1, pcp=1, dcp=1`，EP=16，端口 7600，DP RPC 12362。
+> - **P**：3 个 pod，每 pod 1 个实例，16 卡全用 → `tp=4, pcp=4, dp=1, dcp=16`，EP=16，端口 7100。
+> - **D**：1 个 pod，1 个引擎，16 卡全用 → `tp=16, dp=1, pcp=1, dcp=16`，EP=16，端口 7600，DP RPC 12362。
 > - 并发：引擎 `max_num_seqs=64`，回放 `CONCURRENT=64`。
 > - 代码：**MTP 用基础镜像代码（vllm-ascend `006059699` / vllm `0d296ae037`）**；**DSpark 用 per-group 之后的代码（vllm-ascend `5af2620a2` / vllm `678841e064`（feat 分支纯 DSpark 基线））**。四个 pod 的基础镜像是同一个 `vllm-ascend:vllm_v0.35.0_ascend_main_v2`；所谓“换镜像”在不用删 pod 的前提下等价于在 4 个 pod 内 `git fetch + git checkout -f` 到对应 commit（`deploy_code.sh` 完成）。
 
@@ -41,7 +41,7 @@
 | D additional-config | `enable_cpu_binding / multistream_overlap_shared_expert / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / recompute_scheduler_enable / ascend_compilation_config{npugraph_ex,static_kernel,super_kernel}` | `enable_cpu_binding / multistream_overlap_shared_expert / recompute_scheduler_enable / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / ascend_compilation_config{npugraph_ex}` |
 | D cudagraph capture sizes | `[1,2,3,4,8,16,32,60,64]` FULL_DECODE_ONLY | `[7,8,14,16,21,24,28,32,35,42,48,56,64,70,96,98,128,133,192,196,256]` FULL_DECODE_ONLY（无 DCP+BF16 下砍掉 >256 省图捕获显存；更大 batch 走 eager） |
 
-> `VLLM_KV_CACHE_LAYOUT=HND`：无 DCP（DCP=1），TP=16 的 DSpark draft GQA 每 rank 1 个 KV head、P TP4 每 rank 4 个 KV head，HND 走向量化的 head 分片路径；MTP MLA 在 HND 下字节等价。
+> `VLLM_KV_CACHE_LAYOUT=BLHNC`：DCP=16 要求 block-outer 布局（valid layouts: BLNHC/BLHNC），HND alias LBHNC 不满足；BLHNC 即 block-outer 的 HND，Mooncake base_worker 接受 `LBHNC/HND/BLHNC`。
 
 ## 和 950(A5) 原配置的已知差异（模拟口径要记住）
 
