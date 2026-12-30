@@ -18,6 +18,8 @@ NIC_NAME="${NIC_NAME:-eno0}"
 WEIGHTS="${WEIGHTS:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindex_kv_share_1m_8_261207_5000_hf}"
 DRAFT_MODEL="${DRAFT_MODEL:-/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/checkpoints/checkpoint_best}"
 SERVED_MODEL="${SERVED_MODEL:-TeleChat3-285B}"
+QUANTIZATION="${QUANTIZATION:-}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
 HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-2560}"
@@ -66,6 +68,9 @@ KV_CFG="{
   }
 }"
 
+QUANT_ARGS=()
+if [[ -n "$QUANTIZATION" ]]; then QUANT_ARGS+=(--quantization "$QUANTIZATION"); fi
+
 cd "$DEPLOY" || exit 1
 echo "[P] ip=$POD_IP nic=$NIC_NAME tp=$TP pcp=$PCP port=$PORT log=$LOG_FILE" >> "$LOG_FILE"
 
@@ -77,10 +82,11 @@ nohup vllm serve "$WEIGHTS" \
   --enable-expert-parallel \
   --seed 1024 \
   --served-model-name "$SERVED_MODEL" \
-  --max-model-len 262144 \
+  --max-model-len "$MAX_MODEL_LEN" \
   --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" \
   --max-num-seqs "$MAX_NUM_SEQS" \
   --trust-remote-code \
+  "${QUANT_ARGS[@]}" \
   --enforce-eager \
   --gpu-memory-utilization "$GPU_MEM_UTIL" \
   --speculative-config "{\"method\": \"dspark\", \"num_speculative_tokens\": 7, \"draft_decode_context_parallel_size\": 1, \"model\": \"${DRAFT_MODEL}\"}" \

@@ -19,6 +19,8 @@ NIC_NAME="${NIC_NAME:-eno0}"
 WEIGHTS="${WEIGHTS:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindex_kv_share_1m_8_261207_5000_hf}"
 DRAFT_MODEL="${DRAFT_MODEL:-/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/checkpoints/checkpoint_best}"
 SERVED_MODEL="${SERVED_MODEL:-TeleChat3-285B}"
+QUANTIZATION="${QUANTIZATION:-}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-1024}"
 HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-2560}"
@@ -64,6 +66,9 @@ KV_CFG="{
   }
 }"
 
+QUANT_ARGS=()
+if [[ -n "$QUANTIZATION" ]]; then QUANT_ARGS+=(--quantization "$QUANTIZATION"); fi
+
 cd "$DEPLOY" || exit 1
 
 for r in $(seq 0 $((DP - 1))); do
@@ -83,10 +88,11 @@ for r in $(seq 0 $((DP - 1))); do
     --enable-expert-parallel \
     --seed 1024 \
     --served-model-name "$SERVED_MODEL" \
-    --max-model-len 262144 \
+    --max-model-len "$MAX_MODEL_LEN" \
     --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" \
     --max-num-seqs "$MAX_NUM_SEQS" \
     --trust-remote-code \
+  "${QUANT_ARGS[@]}" \
     --gpu-memory-utilization "$GPU_MEM_UTIL" \
     --async-scheduling \
     --compilation-config '{"cudagraph_capture_sizes": [7, 8, 14, 16, 21, 24, 28, 32, 35, 42, 48, 56, 64, 70, 96, 98, 128, 133, 192, 196, 256, 259, 385, 448, 512], "cudagraph_mode": "FULL_DECODE_ONLY"}' \
