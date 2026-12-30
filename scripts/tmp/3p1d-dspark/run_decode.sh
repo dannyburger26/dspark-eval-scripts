@@ -20,6 +20,7 @@ WEIGHTS="${WEIGHTS:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_
 DRAFT_MODEL="${DRAFT_MODEL:-/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/checkpoints/checkpoint_best}"
 SERVED_MODEL="${SERVED_MODEL:-TeleChat3-285B}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-1024}"
 HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-2560}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.96}"
 LOG_DIR="${LOG_DIR:-$DEPLOY/logs}"
@@ -83,7 +84,7 @@ for r in $(seq 0 $((DP - 1))); do
     --seed 1024 \
     --served-model-name "$SERVED_MODEL" \
     --max-model-len 262144 \
-    --max-num-batched-tokens 1024 \
+    --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" \
     --max-num-seqs "$MAX_NUM_SEQS" \
     --trust-remote-code \
     --gpu-memory-utilization "$GPU_MEM_UTIL" \
