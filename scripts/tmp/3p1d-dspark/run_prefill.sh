@@ -74,7 +74,7 @@ QUANT_ARGS=()
 if [[ -n "$QUANTIZATION" ]]; then QUANT_ARGS+=(--quantization "$QUANTIZATION"); fi
 
 cd "$DEPLOY" || exit 1
-echo "[P] ip=$POD_IP nic=$NIC_NAME tp=$TP pcp=$PCP port=$PORT weights=$WEIGHTS quantization='${QUANTIZATION}' kv_cache_layout=$VLLM_KV_CACHE_LAYOUT max_model_len=$MAX_MODEL_LEN gpu_mem_util=$GPU_MEM_UTIL max_num_batched_tokens=$MAX_NUM_BATCHED_TOKENS max_num_seqs=$MAX_NUM_SEQS hccl_buffsize=$HCCL_BUFFSIZE log=$LOG_FILE" >> "$LOG_FILE"
+echo "[P] ip=$POD_IP nic=$NIC_NAME tp=$TP pcp=$PCP port=$PORT weights=$WEIGHTS quantization='${QUANTIZATION}' kv_cache_layout=${VLLM_KV_CACHE_LAYOUT:-unset} max_model_len=$MAX_MODEL_LEN gpu_mem_util=$GPU_MEM_UTIL max_num_batched_tokens=$MAX_NUM_BATCHED_TOKENS max_num_seqs=$MAX_NUM_SEQS hccl_buffsize=$HCCL_BUFFSIZE log=$LOG_FILE" >> "$LOG_FILE"
 
 nohup vllm serve "$WEIGHTS" \
   --host "$POD_IP" \
