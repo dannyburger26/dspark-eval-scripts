@@ -22,7 +22,7 @@ WEIGHTS="${WEIGHTS:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_
 DRAFT_MODEL="${DRAFT_MODEL:-/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/checkpoints/checkpoint_best}"
 SERVED_MODEL="${SERVED_MODEL:-xing4_285b}"
 QUANTIZATION="${QUANTIZATION:-}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-196608}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-172032}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
 
 if [[ "$ARM" == "mtp" ]]; then

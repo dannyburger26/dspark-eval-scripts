@@ -25,7 +25,7 @@
 |---|---|---|
 | 权重（BF16，未量化） | `/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindex_kv_share_1m_8_261207_5000_hf` | 同左 |
 | 量化 | 无（不传 `--quantization`；A3 用不了 mxfp4） | 同左 |
-| max_model_len | **196608**（A3 BF16 默认；可用 `MAX_MODEL_LEN` 覆盖） | **196608**（同左） |
+| max_model_len | **172032**（A3 BF16 上限约 174336；可用 `MAX_MODEL_LEN` 覆盖） | **172032**（同左） |
 | max_num_seqs | 64 | 64 |
 | speculative | `{"method":"mtp","num_speculative_tokens":5,"enforce_eager":true}` | `{"method":"dspark","num_speculative_tokens":7,"draft_decode_context_parallel_size":1,"model":"<1221 checkpoint_best>"}` |
 | KV dtype | **不传（BF16 KV）**：A3 不支持 FP8_ATTENTION，`vllm_ascend/platform.py` 会 assert；950 的 fp8 KV 只能 A5 用 | 不传（默认 BF16 KV，同 950 DSpark） |
@@ -33,7 +33,7 @@
 | prefix caching | 开 | 开 |
 | per-group / FUSE | 均关 | `VLLM_PER_GROUP_KV_POOLS=1`、`PROMPT_LEN=65536`、`DEMAND_SCALE=0.5`、`VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1` |
 | P gpu util | 0.92 | 0.93 |
-| D gpu util | 0.96 | 0.97 |
+| D gpu util | 0.98 | 0.98 |
 | P max-num-batched-tokens | **8192**（A3 默认，可用 `P_MAX_NUM_BATCHED_TOKENS=16384` 覆盖） | **8192**（同上） |
 | D max-num-batched-tokens | 1024 | 1024 |
 | P HCCL_BUFFSIZE | **8192 MB**（A3 默认；EP16 下需比 A5 的 2048 大） | **8192 MB** |
@@ -45,7 +45,7 @@
 
 ## 和 950(A5) 原配置的已知差异（模拟口径要记住）
 
-1. **权重是 BF16 而非 A5 的 mxfp4**：BF16 在 TP4/EP16 下每卡权重约 36.13 GiB（mxfp4 约 11.9 GiB），KV 余量小很多；`max_model_len` 默认先用 196608。若 262144 能放下可用 `MAX_MODEL_LEN=262144` 覆盖；若启动报 KV 不足，日志会给出 `estimated maximum model length`，按那个值向下取整设 `MAX_MODEL_LEN`（例如 131072）。
+1. **权重是 BF16 而非 A5 的 mxfp4**：BF16 在 TP4/EP16 下每卡权重约 36.13 GiB（mxfp4 约 11.9 GiB），KV 余量小很多；实测 196608 需要 12.87 GiB KV、只有 11.42 GiB（估算最大约 174336），默认改为 **172032**（1344 个 128 token block）。仍可用 `MAX_MODEL_LEN` 覆盖；若还报 KV 不足，按日志 `estimated maximum model length` 再向下取整（如 163840/131072）。
 2. **没有 AscendStoreConnector/memcache**：A3 容器没有 `memcache_hybrid`/MMC 配置，连接器只用 `MooncakeConnectorV2`（没有 950 的 `MultiConnector` + layerwise KV offload）。
 3. **HCCL_BUFFSIZE 和 P max-num-batched-tokens**：950 是 P 16384 + HCCL 2048（A5 96GB）；A3 是 64GB 且 EP16 的 `moe_distribute_dispatch_v2` 窗口按 EP 总 token 放大，默认先用 P 8192 + HCCL 8192MB。要完全贴 950 的 16384 可尝试 `P_MAX_NUM_BATCHED_TOKENS=16384 P_HCCL_BUFFSIZE=12288`，但可能 OOM/窗口断言，不行就回默认。
 4. **A3 是 64GB 卡、eno0**，A5(950DT) 是 96GB 卡、bond4；绝对数值不可直接等同，重点看 MTP/DSpark 在同一 A3 拓扑下的相对差。
