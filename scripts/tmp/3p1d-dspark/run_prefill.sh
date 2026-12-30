@@ -1,18 +1,15 @@
 #!/usr/bin/env bash
-# A3 4-node 3P1D DSpark — P 节点（每个 P pod 1 个 vllm serve；3 个 P pod 组成 DP3 x TP16）
-# 用法（pod 内，由 start_3p1d.sh 调起）：
-#   bash run_prefill.sh <dp_rank 0|1|2> <dp_address=P0_pod_IP>
+# A3 4-node 3P1D DSpark — P 节点（BF16 权重，复现 950 的“每 P 节点 tp=1, pcp=N, dp=1”结构）
+# 每个 P pod 一个 vllm serve 进程：tp=1, pcp=16, dp=1（16 卡全部作为 PCP ranks；EP=16）
+# 用法（pod 内，由 start_3p1d.sh 调起）：bash run_prefill.sh
 set -uo pipefail
 source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
 
-RANK="${1:?dp_rank(0/1/2)}"
-DP_ADDR="${2:?dp_address(P0 pod IP)}"
-DP_SIZE="${DP_SIZE:-3}"
-TP="${TP:-16}"
+TP="${TP:-1}"
+PCP="${PCP:-16}"
 PORT="${PORT:-7100}"
 KV_PORT="${KV_PORT:-30000}"
 ENGINE_ID="${ENGINE_ID:-0}"
-DP_RPC_PORT="${DP_RPC_PORT:-12321}"
 DEPLOY="${DEPLOY:-$(cd "$(dirname "$0")" && pwd)}"
 POD_IP="${POD_IP:-$(hostname -i 2>/dev/null | awk '{print $1}')}"
 [[ -n "$POD_IP" ]] || POD_IP="$(ip -4 -o addr show 2>/dev/null | awk '{split($4,a,"/"); if (a[1] !~ /^127\./) {print a[1]; exit}}')"
@@ -20,11 +17,13 @@ NIC_NAME="${NIC_NAME:-eno0}"
 WEIGHTS="${WEIGHTS:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindex_kv_share_1m_8_261207_5000_hf}"
 DRAFT_MODEL="${DRAFT_MODEL:-/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/checkpoints/checkpoint_best}"
 SERVED_MODEL="${SERVED_MODEL:-TeleChat3-285B}"
-KV_CACHE_MEMORY="${KV_CACHE_MEMORY:-36852786688}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
+GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.93}"
 LOG_DIR="${LOG_DIR:-$DEPLOY/logs}"
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/prefill_${POD_IP}_${PORT}.log"
 
+# 16 卡全给本 P 实例（cp/pcp 组大小 = tp*pcp = 16）
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}"
 export HCCL_IF_IP="$POD_IP"
 export GLOO_SOCKET_IFNAME="$NIC_NAME"
@@ -60,34 +59,28 @@ KV_CFG="{
   \"kv_port\": \"${KV_PORT}\",
   \"engine_id\": \"${ENGINE_ID}\",
   \"kv_connector_extra_config\": {
-    \"prefill\": {\"dp_size\": ${DP_SIZE}, \"tp_size\": ${TP}},
-    \"decode\": {\"dp_size\": 1, \"tp_size\": ${TP}}
+    \"prefill\": {\"dp_size\": 3, \"tp_size\": 1},
+    \"decode\": {\"dp_size\": 16, \"tp_size\": 1}
   }
 }"
 
 cd "$DEPLOY" || exit 1
-echo "[P] ip=$POD_IP nic=$NIC_NAME rank=$RANK/$DP_SIZE addr=$DP_ADDR port=$PORT tp=$TP log=$LOG_FILE" >> "$LOG_FILE"
+echo "[P] ip=$POD_IP nic=$NIC_NAME tp=$TP pcp=$PCP port=$PORT log=$LOG_FILE" >> "$LOG_FILE"
 
 nohup vllm serve "$WEIGHTS" \
   --host "$POD_IP" \
   --port "$PORT" \
-  --data-parallel-size "$DP_SIZE" \
-  --data-parallel-rank "$RANK" \
-  --data-parallel-address "$DP_ADDR" \
-  --data-parallel-rpc-port "$DP_RPC_PORT" \
   --tensor-parallel-size "$TP" \
-  --prefill-context-parallel-size 1 \
+  --prefill-context-parallel-size "$PCP" \
   --enable-expert-parallel \
   --seed 1024 \
   --served-model-name "$SERVED_MODEL" \
   --max-model-len 262144 \
-  --decode-context-parallel-size 16 \
-  --cp-kv-cache-interleave-size 128 \
   --max-num-batched-tokens 16384 \
-  --max-num-seqs 32 \
+  --max-num-seqs "$MAX_NUM_SEQS" \
   --trust-remote-code \
-  --kv-cache-memory="${KV_CACHE_MEMORY}" \
   --enforce-eager \
+  --gpu-memory-utilization "$GPU_MEM_UTIL" \
   --speculative-config "{\"method\": \"dspark\", \"num_speculative_tokens\": 7, \"draft_decode_context_parallel_size\": 1, \"model\": \"${DRAFT_MODEL}\"}" \
   --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true, "ascend_compilation_config": {"enable_npugraph_ex": true}}' \
   --uvicorn-log-level error \
@@ -99,4 +92,4 @@ nohup vllm serve "$WEIGHTS" \
   --enable-prompt-tokens-details \
   --kv-transfer-config "$KV_CFG" \
   >> "$LOG_FILE" 2>&1 < /dev/null &
-echo "started P rank=$RANK port=$PORT pid=$! log=$LOG_FILE"
+echo "started P port=$PORT pid=$! log=$LOG_FILE"
