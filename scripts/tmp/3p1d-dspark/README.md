@@ -50,3 +50,19 @@
 - 日志有 `Per-group KV pools enabled`、`Initializing Mooncake Scheduler/worker`，无 `Traceback`/`ERROR`。
 - 风险：D 从 2P1D 的 2 节点（DP2×TP16，weight 分在 32 卡）变为 1 节点（TP16，16 卡），EP=16，每卡权重约翻倍；如 OOM 可降低 `--kv-cache-memory`（如 20GB）后再试。
 - 还没有起压测（回放 300/2300 需要另起/配置 PD proxy：P=3 个 7100 端点，D=1 个 7600 端点）。
+
+## 显存核算（2026-12-30 实测）
+
+- 主权重目录 `572.30 GB`（= 533.0 GiB）：`experts=556.22 GB`（518.0 GiB），`dense=16.09 GB`（14.98 GiB）。
+- A3 每卡 HBM = `65536 MB` = **64 GiB**（`npu-smi info`，4 个 pod 一致）；每 pod 16 卡 = 1024 GiB。
+- 切分（TP 切 dense；开启 expert-parallel 时 experts 按 EP 组 = `dp × pcp × tp` 切，见 `parallel_state.py` 的 `all_ranks` reshape 与 `_MC2` 组）：
+
+| 方案 | 每卡 dense | 每卡 experts | 每卡权重 | + KV(34.33 GiB) | 结果 |
+|---|---:|---:|---:|---:|---|
+| 950 P（tp1, pcp4, dp1, EP4） | 14.98 GiB | 518/4=129.50 GiB | **144.48 GiB** | — | 远超 64 GiB，不可能 |
+| 950 D（tp1, dp4, pcp1, EP4） | 14.98 GiB | 129.50 GiB | **144.48 GiB** | — | 远超 64 GiB，不可能 |
+| A3 P DP3×TP16（EP48） | 0.94 GiB | 518/48=10.79 GiB | **11.73 GiB** | 46.06 GiB | 可行（留 ~18 GiB） |
+| A3 D TP16×DP1（EP16） | 0.94 GiB | 518/16=32.38 GiB | **33.31 GiB** | 67.64 GiB | 超 64 GiB，故 D 默认 KV 降到 20 GB（18.63 GiB）→ 51.94 GiB，留 ~12 GiB |
+| A3 上 tp1 铺满 16 卡（P 独立 dp1×pcp16，EP16；或 D dp16×tp1） | 14.98 GiB | 32.38 GiB | **47.36 GiB** | 81.69 GiB | 仅权重可放，KV 只剩 ~16.6 GiB，风险高 |
+
+- `--kv-cache-memory` 是**逐 worker/逐卡**的 KV cache 字节数（`vllm_ascend/worker/worker.py:858-870` 的 `determine_available_memory()`）；脚本里做成环境变量 `KV_CACHE_MEMORY`（P 默认 `36852786688`，D 默认 `20000000000`），D OOM 时继续降（如 `15000000000`）。

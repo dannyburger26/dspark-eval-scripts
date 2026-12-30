@@ -15,6 +15,7 @@ NIC_NAME="${NIC_NAME:-eno0}"
 WEIGHTS="${WEIGHTS:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindex_kv_share_1m_8_261207_5000_hf}"
 DRAFT_MODEL="${DRAFT_MODEL:-/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/checkpoints/checkpoint_best}"
 SERVED_MODEL="${SERVED_MODEL:-TeleChat3-285B}"
+KV_CACHE_MEMORY="${KV_CACHE_MEMORY:-20000000000}"
 LOG_DIR="${LOG_DIR:-$DEPLOY/logs}"
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/decode_${POD_IP}_${PORT}.log"
@@ -76,7 +77,7 @@ nohup vllm serve "$WEIGHTS" \
   --max-num-batched-tokens 1024 \
   --max-num-seqs 32 \
   --trust-remote-code \
-  --kv-cache-memory=36852786688 \
+  --kv-cache-memory="${KV_CACHE_MEMORY}" \
   --async-scheduling \
   --compilation-config '{"cudagraph_capture_sizes": [7, 8, 14, 16, 21, 24, 28, 32, 35, 42, 48, 56, 64, 70, 96, 98, 128, 133, 192, 196, 256, 259, 385, 448, 512], "cudagraph_mode": "FULL_DECODE_ONLY"}' \
   --speculative-config "{\"method\": \"dspark\", \"num_speculative_tokens\": 7, \"draft_decode_context_parallel_size\": 1, \"model\": \"${DRAFT_MODEL}\"}" \
