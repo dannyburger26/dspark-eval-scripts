@@ -7,7 +7,7 @@ P0="${P0:-tele-4nodes-1m-pnode-yfb-mtp-nocache-master-0}"
 P1="${P1:-tele-4nodes-1m-pnode-yfb-mtp-nocache-worker-0}"
 P2="${P2:-tele-4nodes-1m-dnode-yfb-mtp-nocache-master-0}"
 D0="${D0:-tele-4nodes-1m-dnode-yfb-mtp-nocache-worker-0}"
-D_DP="${D_DP:-4}"
+D_DP="${D_DP:-16}"
 D_PORT_BASE="${D_PORT_BASE:-7600}"
 pod_ip() { sudo kubectl get pod -n "$NS" "$1" -o jsonpath='{.status.podIP}' 2>/dev/null; }
 http_code() { curl -s --noproxy '*' -m 3 -o /dev/null -w '%{http_code}' "$1" 2>/dev/null; }

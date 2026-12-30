@@ -1,28 +1,31 @@
-# A3 4-node 3P1D DSpark（BF16 权重，复现 950 3P1D 结构）
+# A3 4-node 3P1D DSpark（BF16 权重，tp=1 复现 950 结构）
 
-在 4 个 A3 pod（每 pod 16 卡、64 GiB/卡，共 64 卡）上用 BF16 主权重复现 950 的 **3 个 P 节点（pcp=4）+ 1 个 D 节点（dp=4）** 结构；把每节点卡数从 4 放大到 16 时，用 **tp=4** 补足 16 卡（同时把 dense 权重分到 4 卡，显存余量更多）。
+4 个 A3 pod（每 pod 16 卡、64 GiB/卡，共 64 卡），BF16 主权重，**tp=1**；把 950 的每节点 4 卡放大到 16 卡时，P 用 `pcp=16` 填满、D 用 `dp=16` 填满。
 
-## 并行配置（当前脚本默认值）
+## 并行配置（当前脚本默认值，tp=1）
 
 | 角色 | pod | 进程/engine | dp | tp | pcp | dcp | EP=dp×pcp×tp | API 端口 | 每卡权重（BF16，64 GiB 卡） |
 |---|---|---|---|---:|---:|---:|---:|---|---:|
-| P × 3（3 个独立实例，每 pod 1 个 vllm serve） | pnode master-0 (.118)、pnode worker-0 (.109)、dnode master-0 (.167) | 各 1 个 vllm serve | 1 | **4** | **4** | 1（默认，不传） | 1×4×4 = **16** | 7100 | dense 14.98/4 = 3.75 GiB + experts 518.03/16 = 32.38 GiB → **36.13 GiB**，剩 ~27.9 GiB |
-| D（1 个节点） | dnode worker-0 (.186) | **4 个** vllm serve（DP4 × TP4；rank r 用卡 4r..4r+3） | **4** | **4** | 1 | 1 | 4×1×4 = **16** | 7600-7603，DP RPC 12362 | 3.75 + 32.38 = **36.13 GiB**，剩 ~27.9 GiB |
+| P × 3（3 个独立实例，每 pod 1 个 vllm serve） | pnode master-0 (.118)、pnode worker-0 (.109)、dnode master-0 (.167) | 各 1 个 vllm serve | 1 | **1** | **16** | 1（默认，不传） | 1×1×16 = **16** | 7100 | dense 14.98（TP=1 不切）+ experts 518.03/16 = 32.38 → **47.36 GiB**，剩 ~16.6 GiB |
+| D（1 个节点） | dnode worker-0 (.186) | **16 个** vllm serve（DP16 × TP1；rank r 用卡 r） | **16** | **1** | 1 | 1 | 16×1×1 = **16** | 7600-7615，DP RPC 12362 | 14.98 + 32.38 = **47.36 GiB**，剩 ~16.6 GiB |
 
 - 权重（BF16）：`/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindex_kv_share_1m_8_261207_5000_hf`（572.30 GB；experts 556.22 GB / dense 16.09 GB）；`npu-smi` 每卡 HBM 65536 MB = 64 GiB。草稿：`/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/checkpoints/checkpoint_best`（DSpark K=7，`draft_decode_context_parallel_size=1`）。
-- P：`--tensor-parallel-size 4 --prefill-context-parallel-size 4 --enable-expert-parallel`，**不传 `--data-parallel-*`**（A3 上 dp=1 带 address 会卡 create_tcp_store）；`--enforce-eager`、`--max-num-batched-tokens 16384`、`--max-num-seqs 64`、`--gpu-memory-utilization 0.93`。
-- D：4 个进程，rank r 用 4 张卡（`ASCEND_RT_VISIBLE_DEVICES=4r..4r+3`）、`--data-parallel-size 4 --data-parallel-rank r --data-parallel-address <D pod IP> --data-parallel-rpc-port 12362 --tensor-parallel-size 4 --prefill-context-parallel-size 1 --enable-expert-parallel`，端口 7600+r（7600-7603）；`--max-num-batched-tokens 1024 --max-num-seqs 64 --gpu-memory-utilization 0.96 --async-scheduling` + `FULL_DECODE_ONLY`。
+- P：`--tensor-parallel-size 1 --prefill-context-parallel-size 16 --enable-expert-parallel`，**不传 `--data-parallel-*`**；`--enforce-eager`、`--max-num-batched-tokens 8192`（可用环境变量 `MAX_NUM_BATCHED_TOKENS` 覆盖）、`--max-num-seqs 64`、`--gpu-memory-utilization 0.93`。
+- D：16 个进程，rank r 用卡 r（`ASCEND_RT_VISIBLE_DEVICES=r`）、`--data-parallel-size 16 --data-parallel-rank r --data-parallel-address <D pod IP> --data-parallel-rpc-port 12362 --tensor-parallel-size 1 --prefill-context-parallel-size 1 --enable-expert-parallel`，端口 7600+r；`--max-num-batched-tokens 1024 --max-num-seqs 64 --gpu-memory-utilization 0.96 --async-scheduling` + `FULL_DECODE_ONLY`。
 - per-group/FUSE 两侧全开：`VLLM_PER_GROUP_KV_POOLS=1`、`PROMPT_LEN=65536`、`DEMAND_SCALE=0.5`、`VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1`；`PYTHONPATH=/vllm-workspace/vllm-ascend:/vllm-workspace/vllm`。
-- KV transfer：`MooncakeConnectorV2`（A3 当前代码/配置：P `kv_producer` kv_port 30000 engine_id 0；D `kv_consumer` kv_port 35000 engine_id 1）。`kv_connector_extra_config`（**受 `check_kv_extra_config` 校验**，`vllm_ascend/utils.py`）：
-  - P `prefill: {"dp_size": 1, "tp_size": 4}`（必须等于 P 引擎自己的 dp=1 / tp=4）；`decode: {"dp_size": 4, "tp_size": 4}`
-  - D `decode: {"dp_size": 4, "tp_size": 4}`（必须等于 D 引擎自己的 dp=4 / tp=4）；`prefill: {"dp_size": 1, "tp_size": 4}`
-  - 别写成 950 doc 里的 `prefill.dp_size=3`（那是 3 个 P 节点总数，A3 这版代码会校验本引擎 own dp，必须 1）。
-- 不传 `--decode-context-parallel-size 16` / `--cp-kv-cache-interleave-size 128`（旧 A3 TP16 配置才用）；不设 `--kv-cache-memory`，用 `--gpu-memory-utilization`。
-- **必须 `unset LOCAL_RANK`**（pod 环境自带 `LOCAL_RANK='0,1,...,15'`，否则 vLLM `envs.py` int() 报错）。
-- **不要 `HCCL_OP_EXPANSION_MODE=CCU_SCHED`**（A3 报 `EI0001 invalid... Expected Atlas A3: AI_CPU | AIV` → `hcclGetRootInfo parameter error`）；脚本已删除该 export。
+- KV transfer：`MooncakeConnectorV2`；`check_kv_extra_config`（`vllm_ascend/utils.py`）要求 producer 的 `prefill.dp_size/tp_size` == P 自己的 dp/tp（1/1），consumer 的 `decode.dp_size/tp_size` == D 自己的 dp/tp（16/1）。脚本里 `prefill {"dp_size":1,"tp_size":1}`、`decode {"dp_size":16,"tp_size":1}`。
+- 不传 `--decode-context-parallel-size 16` / `--cp-kv-cache-interleave-size 128`；不设 `--kv-cache-memory`（用 `--gpu-memory-utilization` 0.93/0.96）。
+- **必须 `unset LOCAL_RANK`**（pod 自带 `LOCAL_RANK='0,1,...,15'`）。
+- **不要 `HCCL_OP_EXPANSION_MODE=CCU_SCHED`**（A3 只接受 `AI_CPU`/`AIV`，脚本已删）。
 - 950 的 V1 + `AscendStoreConnector`(memcache) 未带（A3 无 memcache_hybrid/MMC）。
 
-## 为什么不用 pcp=16 / tp=1（之前试过）
+## tp=1 已知问题（pcp=16 下 P profile 挂 _triton_rope）
+
+- 上一次 `pcp=16` 启动：模型加载成功（P worker `Model loading took 48.28 GiB`），随后在 P 的 `determine_available_memory → profile_run → _dummy_run → speculator.propose → DSpark _generate_draft → _run_model → set_forward_context` 处挂：设备端 `fftsplus aivector error ... vector core exception / timeout or trap error`，`current working operator name is _triton_rope`；`mc2_mask[:num_actual_tokens] = True` 是下一个 op 把前一个异步 kernel 错误抛出。**不是 OOM**。
+- 尚未确定是 pcp=16 的 draft profile 路径 bug，还是单卡（Worker_PCP5/Device 5）的瞬时硬件/算子错误。判别方法：看 3 个 P pod 的全部 PCP rank 是否都报同样错误（`grep -aE 'vector core exception|_triton_rope' logs/prefill_*.log`）；若只有个别 rank/单 pod，则可能是瞬时问题，重跑一次可能就过。
+- 已把 P 的 `max-num-batched-tokens` 从 16384 改成 950 用的 **8192**（可用 `MAX_NUM_BATCHED_TOKENS` 覆盖），以减小 pcp=16 下 replicated draft profile 的 token 数；可再试 `MAX_NUM_BATCHED_TOKENS=4096`/`2048`、`MAX_NUM_SEQS=32`。
+- 若 pcp=16 确定不可用而又必须 tp=1：只剩 950 原样 `tp=1, pcp=4`（每 P 节点 4 卡），但那要用 mxfp4 权重 `/hpfs/huawei/yl/model/285b_indexshare_mtp-mxfp4-wq_b`（每卡约 47.63 GiB；BF16 在 4 卡下 144.5 GiB 放不下）。
+
 
 - 内存上 `P dp=1,tp=1,pcp=16` 每卡权重 = dense 全量 14.98 + experts/16 32.38 = 47.36 GiB 也能装下（模型加载日志显示 48.28 GiB/worker，确实过 load），但 **P 在 pcp=16 下做 profile_run 的 DSpark draft（replicated draft, pcp 组=16）时设备端 `_triton_rope` 报 `vector core exception / timeout or trap`**（`profile_run → _dummy_run → speculator.propose → _generate_draft → _run_model → set_forward_context` 处抛），属于 pcp=16 路径的问题。
 - 改为 **tp=4, pcp=4**：既保留 950 的 pcp=4，又把 dense 分到 4 卡，每卡 36.13 GiB（比 pcp=16 的 47.36 更宽松）；D 用 **dp=4, tp=4**（保留 950 的 dp=4，4 个 API 端口 7600-7603，TP4 每 rank 4 卡）。

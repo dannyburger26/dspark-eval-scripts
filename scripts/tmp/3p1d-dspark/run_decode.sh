@@ -6,8 +6,8 @@ set -uo pipefail
 source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
 unset LOCAL_RANK
 
-DP="${DP:-4}"
-TP="${TP:-4}"
+DP="${DP:-16}"
+TP="${TP:-1}"
 PORT_BASE="${PORT_BASE:-7600}"
 DP_RPC_PORT="${DP_RPC_PORT:-12362}"
 KV_PORT="${KV_PORT:-35000}"

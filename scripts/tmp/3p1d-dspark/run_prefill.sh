@@ -6,8 +6,8 @@ set -uo pipefail
 source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
 unset LOCAL_RANK
 
-TP="${TP:-4}"
-PCP="${PCP:-4}"
+TP="${TP:-1}"
+PCP="${PCP:-16}"
 PORT="${PORT:-7100}"
 KV_PORT="${KV_PORT:-30000}"
 ENGINE_ID="${ENGINE_ID:-0}"
@@ -19,6 +19,7 @@ WEIGHTS="${WEIGHTS:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_
 DRAFT_MODEL="${DRAFT_MODEL:-/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/checkpoints/checkpoint_best}"
 SERVED_MODEL="${SERVED_MODEL:-TeleChat3-285B}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.93}"
 LOG_DIR="${LOG_DIR:-$DEPLOY/logs}"
 mkdir -p "$LOG_DIR"
@@ -60,7 +61,7 @@ KV_CFG="{
   \"engine_id\": \"${ENGINE_ID}\",
   \"kv_connector_extra_config\": {
     \"prefill\": {\"dp_size\": 1, \"tp_size\": ${TP}},
-    \"decode\": {\"dp_size\": 4, \"tp_size\": ${TP}}
+    \"decode\": {\"dp_size\": 16, \"tp_size\": ${TP}}
   }
 }"
 
@@ -76,7 +77,7 @@ nohup vllm serve "$WEIGHTS" \
   --seed 1024 \
   --served-model-name "$SERVED_MODEL" \
   --max-model-len 262144 \
-  --max-num-batched-tokens 16384 \
+  --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" \
   --max-num-seqs "$MAX_NUM_SEQS" \
   --trust-remote-code \
   --enforce-eager \
