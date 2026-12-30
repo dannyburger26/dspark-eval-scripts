@@ -29,9 +29,11 @@ if [[ "$ARM" == "mtp" ]]; then
   GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.96}"
   MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-1024}"
   HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-2560}"
+HCCL_IF_BASE_PORT_BASE="${HCCL_IF_BASE_PORT_BASE:-58000}"
+export HCCL_IF_BASE_PORT_STEP=100
   BLOCK_SIZE="${BLOCK_SIZE:-128}"
-  KV_DTYPE="${KV_DTYPE:-fp8}"
-  INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-fp8}"
+  KV_DTYPE="${KV_DTYPE:-}"
+  INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-}"
   SPEC_CFG='{"method": "mtp", "num_speculative_tokens": 5, "enforce_eager": true}'
   CAPTURE_SIZES='[1, 2, 3, 4, 8, 16, 32, 60, 64]'
   ADD_CFG='{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "enable_mlapo": true, "enable_shared_expert_dp": true, "enable_fused_mc2": 1, "ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": true, "enable_super_kernel": true}, "scheduler_config": {"recompute_scheduler_enable": true}}'
@@ -108,6 +110,7 @@ for r in $(seq 0 $((DP - 1))); do
   devs="$(seq -s, $((r * TP)) $((r * TP + TP - 1)))"
   log_file="$LOG_DIR/decode_${POD_IP}_${port}.log"
   echo "[D] arm=$ARM rank=$r/$DP ip=$POD_IP nic=$NIC_NAME port=$port tp=$TP ep=$((DP*TP)) devices=$devs weights=$WEIGHTS quantization='${QUANTIZATION}' kv_dtype='${KV_DTYPE}' indexer_kv_dtype='${INDEXER_KV_DTYPE}' kv_cache_layout=$VLLM_KV_CACHE_LAYOUT max_model_len=$MAX_MODEL_LEN max_num_batched_tokens=$MAX_NUM_BATCHED_TOKENS max_num_seqs=$MAX_NUM_SEQS block_size=$BLOCK_SIZE hccl_buffsize=$HCCL_BUFFSIZE gpu_mem_util=$GPU_MEM_UTIL per_group=${VLLM_PER_GROUP_KV_POOLS:-0} log=$log_file" >> "$log_file"
+  export HCCL_IF_BASE_PORT="$((HCCL_IF_BASE_PORT_BASE + r * 1000))"
   ASCEND_RT_VISIBLE_DEVICES="$devs" nohup vllm serve "$WEIGHTS" \
     --host "$POD_IP" \
     --port "$port" \

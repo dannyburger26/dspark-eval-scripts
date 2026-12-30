@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 在 4 个 pod 内切换 vllm-ascend / vllm 代码版本（A5 仿真的两臂）
-#   ARM=mtp    : 基础镜像代码 vllm-ascend 006059699 + vllm 0d296ae037
-#   ARM=dspark : feat 分支 5af2620a2 + vllm 678841e064（纯 DSpark 基线，含 per-group/SFA-DCP）
+#   ARM=mtp    : 基础镜像代码 vllm-ascend 006059699 + vllm 5d3d397dd8（0d296ae037 + 每 worker HCCL 端口补丁）
+#   ARM=dspark : feat 分支 5af2620a2 + vllm 7f3c890210（678841e064 + 每 worker HCCL 端口补丁）
 # 用法：sudo env ARM=mtp bash /hpfs/huawei/yfb/a5-sim-3p1d/deploy_code.sh
 set -uo pipefail
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then echo "[ERR] run as root: sudo env ARM=mtp|dspark bash $0" >&2; exit 1; fi
@@ -14,9 +14,9 @@ P2="${P2:-tele-4nodes-1m-dnode-yfb-mtp-nocache-master-0}"
 D0="${D0:-tele-4nodes-1m-dnode-yfb-mtp-nocache-worker-0}"
 ARM="${ARM:-dspark}"
 if [[ "$ARM" == "mtp" ]]; then
-  VA_SHA="006059699"; VL_SHA="0d296ae037"; VA_BR="container-deploy-20261215"; VL_BR="container-deploy-20261215"
+  VA_SHA="006059699"; VL_SHA="5d3d397dd8"; VA_BR="container-deploy-20261215"; VL_BR="fix/a5sim-port-mtp"
 elif [[ "$ARM" == "dspark" ]]; then
-  VA_SHA="5af2620a2"; VL_SHA="678841e064"; VA_BR="feat/mtp1-dspark6-285b-5af"; VL_BR="feat/mtp1-dspark6-285b-5af"
+  VA_SHA="5af2620a2"; VL_SHA="7f3c890210"; VA_BR="feat/mtp1-dspark6-285b-5af"; VL_BR="fix/a5sim-port-dspark"
 else
   echo "[ERR] ARM 只能是 mtp 或 dspark，当前=$ARM"; exit 1
 fi

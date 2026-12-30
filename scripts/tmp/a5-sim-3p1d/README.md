@@ -28,7 +28,7 @@
 | max_model_len | **196608**（A3 BF16 默认；可用 `MAX_MODEL_LEN` 覆盖） | **196608**（同左） |
 | max_num_seqs | 64 | 64 |
 | speculative | `{"method":"mtp","num_speculative_tokens":5,"enforce_eager":true}` | `{"method":"dspark","num_speculative_tokens":7,"draft_decode_context_parallel_size":1,"model":"<1221 checkpoint_best>"}` |
-| KV dtype | `--kv-cache-dtype fp8` + `--attention-config '{"indexer_kv_dtype":"fp8"}'` | 不传（默认 BF16 KV，同 950 DSpark） |
+| KV dtype | **不传（BF16 KV）**：A3 不支持 FP8_ATTENTION，`vllm_ascend/platform.py` 会 assert；950 的 fp8 KV 只能 A5 用 | 不传（默认 BF16 KV，同 950 DSpark） |
 | block-size | P 32 / D 128 | P 128 / D 128 |
 | prefix caching | 开 | 开 |
 | per-group / FUSE | 均关 | `VLLM_PER_GROUP_KV_POOLS=1`、`PROMPT_LEN=65536`、`DEMAND_SCALE=0.5`、`VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1` |
@@ -49,7 +49,7 @@
 2. **没有 AscendStoreConnector/memcache**：A3 容器没有 `memcache_hybrid`/MMC 配置，连接器只用 `MooncakeConnectorV2`（没有 950 的 `MultiConnector` + layerwise KV offload）。
 3. **HCCL_BUFFSIZE 和 P max-num-batched-tokens**：950 是 P 16384 + HCCL 2048（A5 96GB）；A3 是 64GB 且 EP16 的 `moe_distribute_dispatch_v2` 窗口按 EP 总 token 放大，默认先用 P 8192 + HCCL 8192MB。要完全贴 950 的 16384 可尝试 `P_MAX_NUM_BATCHED_TOKENS=16384 P_HCCL_BUFFSIZE=12288`，但可能 OOM/窗口断言，不行就回默认。
 4. **A3 是 64GB 卡、eno0**，A5(950DT) 是 96GB 卡、bond4；绝对数值不可直接等同，重点看 MTP/DSpark 在同一 A3 拓扑下的相对差。
-5. 950 MTP5 的 `P block-size=32 / D=128` 与 `fp8 KV` 原样保留；如果 A3 基础镜像不支持 fp8 KV，给 MTP 传 `P_KV_DTYPE=auto D_KV_DTYPE=auto P_INDEXER_KV_DTYPE=auto D_INDEXER_KV_DTYPE=auto` 回退 BF16 KV（需看日志确认）。
+5. 950 MTP5 的 `P block-size=32 / D=128` 保留；但 **A3 不支持 `FP8_ATTENTION`**（platform.py 的 `assert get_current_hardware_profile().supports(FP8_ATTENTION)`），因此 MTP 两臂的 KV dtype 改为不传（BF16 KV）。这是相对 A5 的已知差异。
 
 ## 执行步骤（服务器，全部单行）
 
@@ -147,3 +147,14 @@ sudo env ARM=dspark LIMIT=300 bash /hpfs/huawei/yfb/a5-sim-3p1d/replay_64.sh
 - 两个 DEPLOY 目录放同一份脚本（`pd_proxy.py` 也要各有一份），pod 名用 P0/P1/P2/D0 环境变量覆盖，RUN_TAG 默认按 ARM 区分，日志/结果不会互相覆盖。
 - 两组的 P0/P1/P2 对应：pnode-master-0 / pnode-worker-0 / dnode-master-0；D0 对应 dnode-worker-0。
 - 启动/回放都用 `sudo nohup env ... bash ... > /tmp/xxx.out 2>&1 &` 放到后台，两组可同时跑。
+
+
+## A3 上 TP4+PCP4/D 多进程的 HCCL 端口冲突（本轮修复）
+
+- 现象：DSpark 臂在 profile 阶段报 `EI0019 ... Failed to enable listening for the host network adapter socket. Reason: The IP address ... and port 60000 have already been bound.`；同一 pod 内 TP x PCP 的多个 HCCL group root 或 D 的 4 个 vllm serve 进程共用默认 base port 60000。
+- 修复：vllm 两个臂各加一个兼容 commit：`WorkerProc.worker_main` 里按 worker rank 把 `HCCL_IF_BASE_PORT` 偏移 `rank * HCCL_IF_BASE_PORT_STEP`：
+  - MTP 臂 vllm `5d3d397dd8`（基于 0d296ae037，分支 fix/a5sim-port-mtp）
+  - DSpark 臂 vllm `7f3c890210`（基于 678841e064，分支 fix/a5sim-port-dspark）
+  - vllm-ascend commit 不变（MTP 006059699，DSpark 5af2620a2）。
+- 端口分配：P `HCCL_IF_BASE_PORT=50000`、step=500（16 workers → 50000–57500）；D 每个 DP rank 进程 base=58000+r*1000、step=100（4 workers → 58000–58300/59000–59300/60000–60300/61000–61300）。
+- 这个 patch 只用于本 A5 仿真；不改 vllm-ascend 臂代码。

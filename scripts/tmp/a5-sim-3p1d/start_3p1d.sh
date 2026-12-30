@@ -52,12 +52,13 @@ out="$(sudo kubectl exec -n "$NS" "$D0" -- bash -lc "ss -ltn 2>/dev/null | grep 
 COMMON="ARM='${ARM}' WEIGHTS='${WEIGHTS:-}' DRAFT_MODEL='${DRAFT_MODEL:-}' SERVED_MODEL='${SERVED_MODEL:-}' QUANTIZATION='${QUANTIZATION:-}' MAX_MODEL_LEN='${MAX_MODEL_LEN:-}' MAX_NUM_SEQS='${MAX_NUM_SEQS:-}' VLLM_KV_CACHE_LAYOUT='${VLLM_KV_CACHE_LAYOUT:-}'"
 
 log "===== start P on $P0 / $P1 / $P2 (arm=$ARM, 16 cards/pod, tp=4, pcp=4, dp=1, EP=16) ====="
+pbase="${P_HCCL_IF_BASE_PORT_BASE:-50000}"
 for pod in "$P0" "$P1" "$P2"; do
-  run_in_pod "$pod" "$COMMON GPU_MEM_UTIL='${P_GPU_MEM_UTIL:-${GPU_MEM_UTIL:-}}' MAX_NUM_BATCHED_TOKENS='${P_MAX_NUM_BATCHED_TOKENS:-${MAX_NUM_BATCHED_TOKENS:-}}' HCCL_BUFFSIZE='${P_HCCL_BUFFSIZE:-${HCCL_BUFFSIZE:-}}' BLOCK_SIZE='${P_BLOCK_SIZE:-${BLOCK_SIZE:-}}' KV_DTYPE='${P_KV_DTYPE:-${KV_DTYPE:-}}' INDEXER_KV_DTYPE='${P_INDEXER_KV_DTYPE:-${INDEXER_KV_DTYPE:-}}' bash '$DEPLOY/run_prefill.sh'" || { log "[ERR] start P failed on $pod"; exit 1; }
+  run_in_pod "$pod" "$COMMON HCCL_IF_BASE_PORT='${pbase}' GPU_MEM_UTIL='${P_GPU_MEM_UTIL:-${GPU_MEM_UTIL:-}}' MAX_NUM_BATCHED_TOKENS='${P_MAX_NUM_BATCHED_TOKENS:-${MAX_NUM_BATCHED_TOKENS:-}}' HCCL_BUFFSIZE='${P_HCCL_BUFFSIZE:-${HCCL_BUFFSIZE:-}}' BLOCK_SIZE='${P_BLOCK_SIZE:-${BLOCK_SIZE:-}}' KV_DTYPE='${P_KV_DTYPE:-${KV_DTYPE:-}}' INDEXER_KV_DTYPE='${P_INDEXER_KV_DTYPE:-${INDEXER_KV_DTYPE:-}}' bash '$DEPLOY/run_prefill.sh'" || { log "[ERR] start P failed on $pod"; exit 1; }
 done
 
 log "===== start D on $D0 (arm=$ARM, DP=4, TP=4, 4 ranks x 4 cards, EP=16, ports ${D_PORT_BASE}-$((D_PORT_BASE + D_DP - 1))) ====="
-run_in_pod "$D0" "$COMMON GPU_MEM_UTIL='${D_GPU_MEM_UTIL:-${GPU_MEM_UTIL:-}}' MAX_NUM_BATCHED_TOKENS='${D_MAX_NUM_BATCHED_TOKENS:-${MAX_NUM_BATCHED_TOKENS:-}}' HCCL_BUFFSIZE='${D_HCCL_BUFFSIZE:-${HCCL_BUFFSIZE:-}}' BLOCK_SIZE='${D_BLOCK_SIZE:-${BLOCK_SIZE:-}}' KV_DTYPE='${D_KV_DTYPE:-${KV_DTYPE:-}}' INDEXER_KV_DTYPE='${D_INDEXER_KV_DTYPE:-${INDEXER_KV_DTYPE:-}}' DP='${D_DP}' TP='${TP:-4}' bash '$DEPLOY/run_decode.sh'" || { log "[ERR] start D failed"; exit 1; }
+run_in_pod "$D0" "$COMMON HCCL_IF_BASE_PORT_BASE='${D_HCCL_IF_BASE_PORT_BASE:-58000}' GPU_MEM_UTIL='${D_GPU_MEM_UTIL:-${GPU_MEM_UTIL:-}}' MAX_NUM_BATCHED_TOKENS='${D_MAX_NUM_BATCHED_TOKENS:-${MAX_NUM_BATCHED_TOKENS:-}}' HCCL_BUFFSIZE='${D_HCCL_BUFFSIZE:-${HCCL_BUFFSIZE:-}}' BLOCK_SIZE='${D_BLOCK_SIZE:-${BLOCK_SIZE:-}}' KV_DTYPE='${D_KV_DTYPE:-${KV_DTYPE:-}}' INDEXER_KV_DTYPE='${D_INDEXER_KV_DTYPE:-${INDEXER_KV_DTYPE:-}}' DP='${D_DP}' TP='${TP:-4}' bash '$DEPLOY/run_decode.sh'" || { log "[ERR] start D failed"; exit 1; }
 
 log "===== wait readiness ====="
 ok=0; dok=0
