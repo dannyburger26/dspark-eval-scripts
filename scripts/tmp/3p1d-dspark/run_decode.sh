@@ -6,8 +6,8 @@ set -uo pipefail
 source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
 unset LOCAL_RANK
 
-DP="${DP:-16}"
-TP="${TP:-1}"
+DP="${DP:-4}"
+TP="${TP:-4}"
 PORT_BASE="${PORT_BASE:-7600}"
 DP_RPC_PORT="${DP_RPC_PORT:-12362}"
 KV_PORT="${KV_PORT:-35000}"
@@ -57,7 +57,7 @@ KV_CFG="{
   \"kv_port\": \"${KV_PORT}\",
   \"engine_id\": \"${ENGINE_ID}\",
   \"kv_connector_extra_config\": {
-    \"prefill\": {\"dp_size\": 1, \"tp_size\": 1},
+    \"prefill\": {\"dp_size\": 1, \"tp_size\": ${TP}},
     \"decode\": {\"dp_size\": ${DP}, \"tp_size\": ${TP}}
   }
 }"
@@ -66,9 +66,10 @@ cd "$DEPLOY" || exit 1
 
 for r in $(seq 0 $((DP - 1))); do
   port=$((PORT_BASE + r))
+  devs="$(seq -s, $((r * TP)) $((r * TP + TP - 1)))"
   log_file="$LOG_DIR/decode_${POD_IP}_${port}.log"
-  echo "[D] rank=$r/$DP ip=$POD_IP nic=$NIC_NAME port=$port tp=$TP log=$log_file" >> "$log_file"
-  ASCEND_RT_VISIBLE_DEVICES="$r" nohup vllm serve "$WEIGHTS" \
+  echo "[D] rank=$r/$DP ip=$POD_IP nic=$NIC_NAME port=$port tp=$TP devices=$devs log=$log_file" >> "$log_file"
+  ASCEND_RT_VISIBLE_DEVICES="$devs" nohup vllm serve "$WEIGHTS" \
     --host "$POD_IP" \
     --port "$port" \
     --data-parallel-size "$DP" \

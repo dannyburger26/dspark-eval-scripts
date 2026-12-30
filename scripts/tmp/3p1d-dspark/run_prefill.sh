@@ -6,8 +6,8 @@ set -uo pipefail
 source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
 unset LOCAL_RANK
 
-TP="${TP:-1}"
-PCP="${PCP:-16}"
+TP="${TP:-4}"
+PCP="${PCP:-4}"
 PORT="${PORT:-7100}"
 KV_PORT="${KV_PORT:-30000}"
 ENGINE_ID="${ENGINE_ID:-0}"
@@ -59,8 +59,8 @@ KV_CFG="{
   \"kv_port\": \"${KV_PORT}\",
   \"engine_id\": \"${ENGINE_ID}\",
   \"kv_connector_extra_config\": {
-    \"prefill\": {\"dp_size\": 1, \"tp_size\": 1},
-    \"decode\": {\"dp_size\": 16, \"tp_size\": 1}
+    \"prefill\": {\"dp_size\": 1, \"tp_size\": ${TP}},
+    \"decode\": {\"dp_size\": 4, \"tp_size\": ${TP}}
   }
 }"
 
