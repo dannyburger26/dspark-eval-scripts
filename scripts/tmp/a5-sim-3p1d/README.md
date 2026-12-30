@@ -139,3 +139,11 @@ sudo env ARM=dspark LIMIT=300 bash /hpfs/huawei/yfb/a5-sim-3p1d/replay_64.sh
 - **MTP5 fp8 KV 在 A3 不支持**：日志若报 `kv_cache_dtype fp8` 不支持，给 MTP 两脚本传 `P_KV_DTYPE=auto D_KV_DTYPE=auto P_INDEXER_KV_DTYPE=auto D_INDEXER_KV_DTYPE=auto`（需要 P/D block 仍 32/128 或一起改 128）。
 - **`No module named memcache_hybrid`**：本方案已不使用 AscendStoreConnector，不会触发；若后续要加，需要 A3 上有 memcache_hybrid/MMC。
 - **P/D 起不来先看** `status_3p1d.sh` 末尾的最近错误，或 `ls -t /hpfs/huawei/yfb/a5-sim-3p1d/logs/*.log | head`。
+
+## 8 台并行（两套 4-pod 同时跑）
+
+- A 组（旧 4 pod `*-mtp-nocache-*`）：DEPLOY=`/hpfs/huawei/yfb/a5-sim-3p1d`，ARM=mtp。
+- B 组（新 4 pod `*-a5sim2-*`）：DEPLOY=`/hpfs/huawei/yfb/a5-sim-3p1d-b`，ARM=dspark。
+- 两个 DEPLOY 目录放同一份脚本（`pd_proxy.py` 也要各有一份），pod 名用 P0/P1/P2/D0 环境变量覆盖，RUN_TAG 默认按 ARM 区分，日志/结果不会互相覆盖。
+- 两组的 P0/P1/P2 对应：pnode-master-0 / pnode-worker-0 / dnode-master-0；D0 对应 dnode-worker-0。
+- 启动/回放都用 `sudo nohup env ... bash ... > /tmp/xxx.out 2>&1 &` 放到后台，两组可同时跑。
