@@ -31,7 +31,7 @@
 | KV dtype | **不传（BF16 KV）**：A3 不支持 FP8_ATTENTION，`vllm_ascend/platform.py` 会 assert；950 的 fp8 KV 只能 A5 用 | 不传（默认 BF16 KV，同 950 DSpark） |
 | block-size | P 128 / D 128 | P 128 / D 128 |
 | prefix caching | 开 | 开 |
-| per-group / FUSE | 均关 | `VLLM_PER_GROUP_KV_POOLS=1`、`PROMPT_LEN=65536`、`DEMAND_SCALE=0.5`、`VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1`；**不设置 `ALLOW_SHARED_FALLBACK`**（按 950 对齐） |
+| per-group / FUSE | 均关 | `VLLM_PER_GROUP_KV_POOLS=0`（A3 默认关闭，避免 39.3GB/rank 私有池需求；可显式设 1 覆盖）、`PROMPT_LEN=65536`、`DEMAND_SCALE=0.5`、`VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1`；**不设置 `ALLOW_SHARED_FALLBACK`** |
 | KV connector | `MultiConnector`: `MooncakeConnectorV2` + `AscendStoreConnector`（memcache，layerwise=true，prefetch=3；lookup 0/5） | 同左（P 40200/engine2，D 30500/engine1） |
 | P gpu util | 0.92 | 0.93 |
 | D gpu util | **0.90**（0.98/0.95 时 shared KV 池吃满，warmup/图捕获只剩 ~1.7 GiB、需 1.77 GiB 而 OOM；0.90 约留 10% ≈ 6 GiB 给激活/图捕获，KV 池约 15 GiB/卡） | **0.90**（同上） |
@@ -54,7 +54,7 @@
 4. **A3 是 64GB 卡、eno0**，A5(950DT) 是 96GB 卡、bond4；绝对数值不可直接等同，重点看 MTP/DSpark 在同一 A3 拓扑下的相对差。
 5. 950 MTP5 的 `P block-size=32 / D=128` 保留；但 **A3 不支持 `FP8_ATTENTION`**（platform.py 的 `assert get_current_hardware_profile().supports(FP8_ATTENTION)`），因此 MTP 两臂的 KV dtype 改为不传（BF16 KV）。这是相对 A5 的已知差异。
 6. **DCP=16（两臂 P/D 均开），KV layout 不显式设置**：A3 64GB + BF16 下，P 无 DCP 时 262144 需 17.16 GiB KV、可用仅 6.47 GiB（估算最大 98816）；D 无 DCP 时 `capture_model` OOM。开启 DCP16 后 target MLA KV 按 16 卡切分，262144 可放下；这是相对 950（无 DCP）的已知差异。P 仍保留 `PCP=4`（`DCP = PCP*TP = 16`）。layout 由引擎自动解析，不再强制 BLHNC。
-7. **DSpark per-group 不再设置 `ALLOW_SHARED_FALLBACK`**：按 950 对齐保留 `VLLM_PER_GROUP_KV_POOLS=1`、`PROMPT_LEN=65536`、`DEMAND_SCALE=0.5`。A3 上 P 每 rank KV 预算约 5.65 GiB，而 per-group 64×65536 需要约 36.16 GiB，且 `AscendStoreConnector` 不在 private-pool connector 白名单中；不设 fallback 时预期会在启动阶段直接报 `InsufficientKVMemory` 或 connector 白名单 `KVPlannerError`（以实际日志为准）。
+7. **DSpark per-group 在 A3 上默认关闭（`VLLM_PER_GROUP_KV_POOLS=0`），且不设置 `ALLOW_SHARED_FALLBACK`**：保留 `PROMPT_LEN=65536`、`DEMAND_SCALE=0.5` 仅作 950 口径记录。实测不关时 P 每 rank 预算约 9.50 GB，而 per-group 64×65536 需要 39.32 GB（max_supported_concurrency=15），会直接 `InsufficientKVMemory`；且 `AscendStoreConnector` 不在 private-pool connector 白名单。A3 上先以 shared KV pool + AscendStoreConnector 验证。
 
 ## 执行步骤（服务器，全部单行）
 
