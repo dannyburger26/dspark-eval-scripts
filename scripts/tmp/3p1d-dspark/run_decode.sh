@@ -57,7 +57,7 @@ KV_CFG="{
   \"kv_port\": \"${KV_PORT}\",
   \"engine_id\": \"${ENGINE_ID}\",
   \"kv_connector_extra_config\": {
-    \"prefill\": {\"dp_size\": 3, \"tp_size\": 1},
+    \"prefill\": {\"dp_size\": 1, \"tp_size\": 1},
     \"decode\": {\"dp_size\": ${DP}, \"tp_size\": ${TP}}
   }
 }"
