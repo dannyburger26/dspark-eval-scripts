@@ -50,10 +50,10 @@ run_in_pod() {
 
 log "===== start P on $P0 / $P1 / $P2 (dp=1, tp=1, pcp=16) ====="
 for pod in "$P0" "$P1" "$P2"; do
-  run_in_pod "$pod" "MAX_NUM_BATCHED_TOKENS='${MAX_NUM_BATCHED_TOKENS:-}' MAX_NUM_SEQS='${MAX_NUM_SEQS:-}' GPU_MEM_UTIL='${GPU_MEM_UTIL:-}' bash '$DEPLOY/run_prefill.sh'" || { log "[ERR] start P failed on $pod"; exit 1; }
+  run_in_pod "$pod" "MAX_NUM_BATCHED_TOKENS='${MAX_NUM_BATCHED_TOKENS:-}' MAX_NUM_SEQS='${MAX_NUM_SEQS:-}' GPU_MEM_UTIL='${GPU_MEM_UTIL:-}' HCCL_BUFFSIZE='${HCCL_BUFFSIZE:-}' bash '$DEPLOY/run_prefill.sh'" || { log "[ERR] start P failed on $pod"; exit 1; }
 done
 log "===== start D on $D0 (dp=$D_DP, tp=1, ports ${D_PORT_BASE}-$((D_PORT_BASE + D_DP - 1))) ====="
-run_in_pod "$D0" "bash '$DEPLOY/run_decode.sh'" || { log "[ERR] start D failed"; exit 1; }
+run_in_pod "$D0" "GPU_MEM_UTIL='${GPU_MEM_UTIL:-}' HCCL_BUFFSIZE='${HCCL_BUFFSIZE:-}' bash '$DEPLOY/run_decode.sh'" || { log "[ERR] start D failed"; exit 1; }
 
 log "===== wait readiness ====="
 ok=0

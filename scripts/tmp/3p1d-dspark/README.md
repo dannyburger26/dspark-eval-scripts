@@ -51,3 +51,10 @@
 
 - 先看最新 `prefill_*.log` / `decode_*.log` 的第一条 traceback：`sudo grep -an 'Traceback (most recent call last)' <log> | head -3`，再 `sudo sed -n '<行号>,<行号+100>p' <log>`。
 - 如果仍出现 pcp/draft 相关 device error，可先试降低 P 的 `MAX_NUM_BATCHED_TOKENS`（如 4096/2048）或 `MAX_NUM_SEQS=32`；若确认 pcp=16 不可用，则退回 950 式 `tp=1, pcp=4`（4 卡/pod，需 mxfp4 权重）或改 `TP=4 PCP=4`（每卡 36.13 GiB，D `DP=4 TP=4`）。
+
+## pcp=16 P 的 MoE dispatch 窗口断言（14:54 失败根因）
+
+- 三个 P pod 全部 16 个 `Worker_PCPx_EPx` 都报：`moe_distribute_dispatch_v2_a3.cpp:50: Assertion 'realWinSize >= minWinSize`（`[AIV Block xx/48] [ASSERT] ... moe_distribute_dispatch_v2_512_tilingkey ... QuantMode=0 ScaleMode=false FullMesh=0 CommMode=0 ArchTag=A3`），随后 WorkerProc exception；之前看到的 `_triton_rope` / `mc2_mask[:num_actual_tokens]` 只是异步失败后下一个 op 的表面报错。
+- 含义：`moe_distribute_dispatch_v2` 的 HCCL 通信窗口（由 `HCCL_BUFFSIZE` MB 决定，脚本默认 2048MB）< 该次 dispatch 需要的 `minWinSize`。P 在 pcp=16 下 profile 的每 rank token 数与 EP=16、topk=8、hidden=7168 组合，`max-num-batched-tokens=16384` 时约需 16×1632×8×7168×2B ≈ 3.0GB > 2GB，因此断言。
+- 处理：P 的 `--max-num-batched-tokens` 默认降到 **4096**（`get_pcp_profile_num_tokens` 算出的 profile tokens≈864，需求约 1.5GB < 2GB），并支持环境变量 `HCCL_BUFFSIZE`（默认 2048）覆盖；`start_3p1d.sh` 透传 `MAX_NUM_BATCHED_TOKENS` / `MAX_NUM_SEQS` / `HCCL_BUFFSIZE`。也可以保持 8192 token 而把 `HCCL_BUFFSIZE` 提到 4096（多占 2GB/卡显存）。
+- 若断言仍出现，继续降 `MAX_NUM_BATCHED_TOKENS`（2048）或升 `HCCL_BUFFSIZE`。
