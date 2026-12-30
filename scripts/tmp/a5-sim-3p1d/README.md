@@ -32,7 +32,7 @@
 | block-size | P 128 / D 128 | P 128 / D 128 |
 | prefix caching | 开 | 开 |
 | per-group / FUSE | 均关 | `VLLM_PER_GROUP_KV_POOLS=0`（A3 默认关闭，避免 39.3GB/rank 私有池需求；可显式设 1 覆盖）、`PROMPT_LEN=65536`、`DEMAND_SCALE=0.5`、`VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1`；**不设置 `ALLOW_SHARED_FALLBACK`** |
-| KV connector | `MultiConnector`: `MooncakeConnectorV2` + `AscendStoreConnector`（memcache，layerwise=true，prefetch=3；lookup 0/5） | 同左（P 40200/engine2，D 30500/engine1） |
+| KV connector | 默认 `MooncakeConnectorV2`（`USE_ASCEND_STORE=0`）；`USE_ASCEND_STORE=1` 时 `MultiConnector` = `MooncakeConnectorV2` + `AscendStoreConnector`（memcache，layerwise=true，prefetch=3；lookup 0/5） | 同左（P 40200/engine2，D 30500/engine1） |
 | P gpu util | 0.92 | 0.93 |
 | D gpu util | **0.90**（0.98/0.95 时 shared KV 池吃满，warmup/图捕获只剩 ~1.7 GiB、需 1.77 GiB 而 OOM；0.90 约留 10% ≈ 6 GiB 给激活/图捕获，KV 池约 15 GiB/卡） | **0.90**（同上） |
 | P max-num-batched-tokens | **16384**（按 950 对齐） | **16384**（同上） |
@@ -49,7 +49,7 @@
 ## 和 950(A5) 原配置的已知差异（模拟口径要记住）
 
 1. **权重是 BF16 而非 A5 的 mxfp4**：BF16 在 TP4/EP16 下每卡权重约 36.13 GiB（mxfp4 约 11.9 GiB），KV 余量小很多；实测 196608 需要 12.87 GiB KV、只有 11.42 GiB（估算最大约 174336），默认改为 **172032**（1344 个 128 token block）。仍可用 `MAX_MODEL_LEN` 覆盖；若还报 KV 不足，按日志 `estimated maximum model length` 再向下取整（如 163840/131072）。
-2. **已加 AscendStoreConnector/memcache**：连接器改为 `MultiConnector`（`MooncakeConnectorV2` + `AscendStoreConnector`，memcache、layerwise=true、prefetch=3），memcache 配置沿用 `/mnt/tdsc-rw/huawei/yl/xing4.1_285B_TA/mmc/mmc-local.conf`（与 950/A3 2-node 参考一致）。
+2. **AscendStoreConnector（MemCache）在 A3 上需要独立 MemCache 服务**：默认 `USE_ASCEND_STORE=0`，连接器只用 `MooncakeConnectorV2`（可直接启动）。设为 1 时使用 `MultiConnector`（`MooncakeConnectorV2` + `AscendStoreConnector`，memcache、layerwise=true、prefetch=3），但 A3 上要求：① worker 的 `MMC_LOCAL_CONFIG_PATH` 指向零容量配置（`dram.size=0GB`、`hbm.size=0GB`、`storage.enabled=false`）；② 每个节点先启动 standalone MemCache LocalService（另有 MetaService）；A3 容器里没有 950 的 `/mnt/tdsc-rw/.../mmc-local.conf`，当前会报 `AscendStore on A3 requires standalone MemCache ... No such file or directory`。若要用 AscendStore，需先准备该独立服务与配置文件（或用 `backend=mooncake` + `mooncake_master`），或设 `USE_ASCEND_STORE=0` 先跑通。
 3. **HCCL_BUFFSIZE 和 P max-num-batched-tokens**：已按 950 改为 P `max_num_batched_tokens=16384`、P/D `HCCL_BUFFSIZE=2048`（P 两臂 GPU util 仍 0.92/0.93）。若 EP16 下 2048 不够导致 HCCL 窗口断言或 P OOM，再回退。
 4. **A3 是 64GB 卡、eno0**，A5(950DT) 是 96GB 卡、bond4；绝对数值不可直接等同，重点看 MTP/DSpark 在同一 A3 拓扑下的相对差。
 5. 950 MTP5 的 `P block-size=32 / D=128` 保留；但 **A3 不支持 `FP8_ATTENTION`**（platform.py 的 `assert get_current_hardware_profile().supports(FP8_ATTENTION)`），因此 MTP 两臂的 KV dtype 改为不传（BF16 KV）。这是相对 A5 的已知差异。

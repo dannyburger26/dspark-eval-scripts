@@ -49,7 +49,7 @@ out="$(sudo kubectl exec -n "$NS" "$D0" -- bash -lc "ss -ltn 2>/dev/null | grep 
 [[ -z "$out" ]] || { log "[ERR] pod=$D0 already has listener on 7600-7615; stop old engines first"; echo "$out"; exit 1; }
 
 # 公共透传变量；空值在 run_prefill/run_decode 里按 ARM 取默认
-COMMON="ARM='${ARM}' WEIGHTS='${WEIGHTS:-}' DRAFT_MODEL='${DRAFT_MODEL:-}' SERVED_MODEL='${SERVED_MODEL:-}' QUANTIZATION='${QUANTIZATION:-}' MAX_MODEL_LEN='${MAX_MODEL_LEN:-}' MAX_NUM_SEQS='${MAX_NUM_SEQS:-}' VLLM_KV_CACHE_LAYOUT='${VLLM_KV_CACHE_LAYOUT:-}'"
+COMMON="ARM='${ARM}' WEIGHTS='${WEIGHTS:-}' DRAFT_MODEL='${DRAFT_MODEL:-}' SERVED_MODEL='${SERVED_MODEL:-}' QUANTIZATION='${QUANTIZATION:-}' MAX_MODEL_LEN='${MAX_MODEL_LEN:-}' MAX_NUM_SEQS='${MAX_NUM_SEQS:-}' VLLM_KV_CACHE_LAYOUT='${VLLM_KV_CACHE_LAYOUT:-}' USE_ASCEND_STORE='${USE_ASCEND_STORE:-0}' MMC_CONFIG_PATH='${MMC_CONFIG_PATH:-}' MMC_LOCAL_CONFIG_PATH='${MMC_LOCAL_CONFIG_PATH:-}'"
 
 log "===== start P on $P0 / $P1 / $P2 (arm=$ARM, 16 cards/pod, tp=4, pcp=4, dp=1, EP=16) ====="
 pbase="${P_HCCL_IF_BASE_PORT_BASE:-50000}"

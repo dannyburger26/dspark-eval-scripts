@@ -7,6 +7,7 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
 unset LOCAL_RANK
 
 ARM="${ARM:-dspark}"
+USE_ASCEND_STORE="${USE_ASCEND_STORE:-0}"
 DP="${DP:-1}"
 TP="${TP:-16}"
 DCP="${DCP:-16}"
@@ -98,35 +99,48 @@ else
   unset VLLM_ASCEND_FUSE_SFA_DCP_METADATA VLLM_PER_GROUP_KV_POOLS VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE
 fi
 
+if [[ "$USE_ASCEND_STORE" == "1" ]]; then
+  KV_CFG="{
+    \"kv_connector\": \"MultiConnector\",
+    \"kv_role\": \"kv_consumer\",
+    \"kv_port\": \"${KV_PORT}\",
+    \"engine_id\": \"${ENGINE_ID}\",
+    \"kv_connector_extra_config\": {
+      \"connectors\": [
+        {
+          \"kv_connector\": \"MooncakeConnectorV2\",
+          \"kv_role\": \"kv_consumer\",
+          \"kv_port\": \"${KV_PORT}\",
+          \"kv_connector_extra_config\": {
+            \"prefill\": {\"dp_size\": ${PREFILL_DP}, \"tp_size\": ${PREFILL_TP}},
+            \"decode\": {\"dp_size\": ${DP}, \"tp_size\": ${TP}}
+          }
+        },
+        {
+          \"kv_connector\": \"AscendStoreConnector\",
+          \"kv_role\": \"kv_consumer\",
+          \"kv_connector_extra_config\": {
+            \"lookup_rpc_port\": \"${LOOKUP_RPC_PORT}\",
+            \"backend\": \"memcache\",
+            \"use_layerwise\": true,
+            \"layerwise_prefetch_layers\": 3
+          }
+        }
+      ]
+    }
+  }"
+else
 KV_CFG="{
-  \"kv_connector\": \"MultiConnector\",
+  \"kv_connector\": \"MooncakeConnectorV2\",
   \"kv_role\": \"kv_consumer\",
   \"kv_port\": \"${KV_PORT}\",
   \"engine_id\": \"${ENGINE_ID}\",
   \"kv_connector_extra_config\": {
-    \"connectors\": [
-      {
-        \"kv_connector\": \"MooncakeConnectorV2\",
-        \"kv_role\": \"kv_consumer\",
-        \"kv_port\": \"${KV_PORT}\",
-        \"kv_connector_extra_config\": {
-          \"prefill\": {\"dp_size\": ${PREFILL_DP}, \"tp_size\": ${PREFILL_TP}},
-          \"decode\": {\"dp_size\": ${DP}, \"tp_size\": ${TP}}
-        }
-      },
-      {
-        \"kv_connector\": \"AscendStoreConnector\",
-        \"kv_role\": \"kv_consumer\",
-        \"kv_connector_extra_config\": {
-          \"lookup_rpc_port\": \"${LOOKUP_RPC_PORT}\",
-          \"backend\": \"memcache\",
-          \"use_layerwise\": true,
-          \"layerwise_prefetch_layers\": 3
-        }
-      }
-    ]
+    \"prefill\": {\"dp_size\": ${PREFILL_DP}, \"tp_size\": ${PREFILL_TP}},
+    \"decode\": {\"dp_size\": ${DP}, \"tp_size\": ${TP}}
   }
 }"
+fi
 
 DCP_ARGS=()
 if [[ "$DCP" -gt 1 ]]; then DCP_ARGS+=(--decode-context-parallel-size "$DCP" --cp-kv-cache-interleave-size "$CP_INTERLEAVE"); fi
