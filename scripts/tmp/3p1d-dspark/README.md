@@ -27,9 +27,6 @@
 - 若 pcp=16 确定不可用而又必须 tp=1：只剩 950 原样 `tp=1, pcp=4`（每 P 节点 4 卡），但那要用 mxfp4 权重 `/hpfs/huawei/yl/model/285b_indexshare_mtp-mxfp4-wq_b`（每卡约 47.63 GiB；BF16 在 4 卡下 144.5 GiB 放不下）。
 
 
-- 内存上 `P dp=1,tp=1,pcp=16` 每卡权重 = dense 全量 14.98 + experts/16 32.38 = 47.36 GiB 也能装下（模型加载日志显示 48.28 GiB/worker，确实过 load），但 **P 在 pcp=16 下做 profile_run 的 DSpark draft（replicated draft, pcp 组=16）时设备端 `_triton_rope` 报 `vector core exception / timeout or trap`**（`profile_run → _dummy_run → speculator.propose → _generate_draft → _run_model → set_forward_context` 处抛），属于 pcp=16 路径的问题。
-- 改为 **tp=4, pcp=4**：既保留 950 的 pcp=4，又把 dense 分到 4 卡，每卡 36.13 GiB（比 pcp=16 的 47.36 更宽松）；D 用 **dp=4, tp=4**（保留 950 的 dp=4，4 个 API 端口 7600-7603，TP4 每 rank 4 卡）。
-
 ## 使用（服务器，root，单行）
 
 同步脚本：
@@ -40,7 +37,7 @@
 
     sudo bash /hpfs/huawei/yfb/3p1d-dspark/stop_3p1d.sh ; sudo rm -f /hpfs/huawei/yfb/3p1d-dspark/logs/prefill_*.log /hpfs/huawei/yfb/3p1d-dspark/logs/decode_*.log
 
-启动（P 3 个 7100 端口 + D 4 个 7600-7603 端口，等 7/7 个 `/v1/models` 200）：
+启动（P 3 个 7100 端口 + D 16 个 7600-7615 端口，等 19/19 个 `/v1/models` 200）：
 
     sudo bash /hpfs/huawei/yfb/3p1d-dspark/start_3p1d.sh
 
@@ -53,4 +50,4 @@
 ## 若还有报错
 
 - 先看最新 `prefill_*.log` / `decode_*.log` 的第一条 traceback：`sudo grep -an 'Traceback (most recent call last)' <log> | head -3`，再 `sudo sed -n '<行号>,<行号+100>p' <log>`。
-- 如果仍出现 pcp/draft 相关 device error，可试 `PCP=2 TP=8`（`PCP=2 TP=8 bash run_prefill.sh` 环境变量可覆盖）或 `PCP=1 TP=16`；D 也可 `DP=2 TP=8` 等，只要 TP×PCP=16、DP×TP=16 即可。
+- 如果仍出现 pcp/draft 相关 device error，可先试降低 P 的 `MAX_NUM_BATCHED_TOKENS`（如 4096/2048）或 `MAX_NUM_SEQS=32`；若确认 pcp=16 不可用，则退回 950 式 `tp=1, pcp=4`（4 卡/pod，需 mxfp4 权重）或改 `TP=4 PCP=4`（每卡 36.13 GiB，D `DP=4 TP=4`）。
