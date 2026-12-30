@@ -155,10 +155,12 @@ stop_proxy_exact() {
     pids=""
     for p in /proc/[0-9]*; do
       pid="${p#/proc/}"
+      [ "$pid" = "1" ] && continue
       [ "$pid" = "$$" ] && continue
+      [ "$pid" = "$PPID" ] && continue
       args="$(tr "\0" " " < "$p/cmdline" 2>/dev/null || true)"
       case "$args" in
-        *load_balance_proxy_server_example.py*) pids="$pids $pid" ;;
+        *python*load_balance_proxy_server_example.py*) pids="$pids $pid" ;;
       esac
     done
     if [ -n "$pids" ]; then
@@ -176,49 +178,52 @@ stop_engines_for_w() {
   local wpath="$1" pod
   [[ -d "$wpath" ]] || { log "[info] $wpath missing; skip stop"; return 0; }
   for pod in "${ALL_PODS[@]}"; do
-    log "stop engines in pod=$pod W=$wpath (cwd-based exact PIDs)"
+    log "stop engines in pod=$pod W=$wpath (cwd + cmdline filtered PIDs; never PID 1/self)"
     sudo kubectl exec -n "$NS" "$pod" -- env W="$wpath" bash -lc '
       set -u
+      match_pid() {
+        local pid="$1" cwd args
+        [ "$pid" = "1" ] && return 1
+        [ "$pid" = "$$" ] && return 1
+        [ "$pid" = "$PPID" ] && return 1
+        cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+        case "$cwd" in
+          "$W/pnode"|"$W/pnode/"*|"$W/dnode"|"$W/dnode/"*) ;;
+          *) return 1 ;;
+        esac
+        args="$(tr "\0" " " < "/proc/$pid/cmdline" 2>/dev/null || true)"
+        case "$args" in
+          *"/vllm serve "*|*"VLLM::"*|*"multiprocessing.resource_tracker"*) return 0 ;;
+          *) return 1 ;;
+        esac
+      }
       found=""
-      for d in "$W/pnode" "$W/dnode"; do
-        pids=""
-        for p in /proc/[0-9]*; do
-          pid="${p#/proc/}"
-          [ "$pid" = "$$" ] && continue
-          cwd="$(readlink "$p/cwd" 2>/dev/null || true)"
-          case "$cwd" in
-            "$d"|"$d"/*) pids="$pids $pid" ;;
-          esac
-        done
-        if [ -n "$pids" ]; then
-          echo "stopping PIDs under $d:$pids"
-          pids_csv="${pids// /,}"
-          pids_csv="${pids_csv#,}"
-          ps -o pid,ppid,args -p "$pids_csv" 2>/dev/null | head -20
-          kill -TERM $pids 2>/dev/null || true
-          found="$found $pids"
+      for p in /proc/[0-9]*; do
+        pid="${p#/proc/}"
+        if match_pid "$pid"; then
+          echo "stop candidate pid=$pid cmd=$(tr "\0" " " < "$p/cmdline" 2>/dev/null | cut -c1-140)"
+          kill -TERM "$pid" 2>/dev/null || true
+          found="$found $pid"
         fi
       done
       if [ -n "$found" ]; then
         for i in $(seq 1 60); do
           alive=""
-          for d in "$W/pnode" "$W/dnode"; do
-            for p in /proc/[0-9]*; do
-              pid="${p#/proc/}"
-              cwd="$(readlink "$p/cwd" 2>/dev/null || true)"
-              case "$cwd" in "$d"|"$d"/*) alive="$alive $pid" ;; esac
-            done
+          for p in /proc/[0-9]*; do
+            pid="${p#/proc/}"
+            if match_pid "$pid"; then alive="$alive $pid"; fi
           done
           [ -z "$alive" ] && break
           sleep 5
         done
         if [ -n "$alive" ]; then
           echo "force stopping remaining PIDs:$alive"
-          kill -KILL $alive 2>/dev/null || true
+          for pid in $alive; do kill -KILL "$pid" 2>/dev/null || true; done
         fi
       else
-        echo "no matching processes"
+        echo "no matching vllm processes"
       fi
+      exit 0
     ' || log "[warn] stop nonzero pod=$pod W=$wpath"
   done
 }
