@@ -29,7 +29,7 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
 
 if [[ "$ARM" == "mtp" ]]; then
-  GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.98}"
+  GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.95}"
   MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-1024}"
   HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-2560}"
 HCCL_IF_BASE_PORT_BASE="${HCCL_IF_BASE_PORT_BASE:-50000}"
@@ -41,7 +41,7 @@ export HCCL_IF_BASE_PORT_STEP=500
   CAPTURE_SIZES='[1, 2, 3, 4, 8, 16, 32, 60, 64]'
   ADD_CFG='{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "enable_mlapo": true, "enable_shared_expert_dp": true, "enable_fused_mc2": 1, "ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": true, "enable_super_kernel": true}, "scheduler_config": {"recompute_scheduler_enable": true}}'
 else
-  GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.98}"
+  GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.95}"
   MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-1024}"
   HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-2560}"
   BLOCK_SIZE="${BLOCK_SIZE:-128}"

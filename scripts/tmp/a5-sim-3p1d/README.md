@@ -33,13 +33,13 @@
 | prefix caching | 开 | 开 |
 | per-group / FUSE | 均关 | `VLLM_PER_GROUP_KV_POOLS=1`、`PROMPT_LEN=65536`、`DEMAND_SCALE=0.5`、`VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK=1`、`VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1`（A3 上 private pools 放不下 64×65536，自动回退 shared pool 并告警） |
 | P gpu util | 0.92 | 0.93 |
-| D gpu util | 0.98 | 0.98 |
+| D gpu util | **0.95**（原 0.98 时 KV 吃满，图捕获只剩 1.74 GiB、需 1.77 GiB 而 OOM；DCP16 下单请求 KV 很小，0.95 仍有约 15 GiB/卡 KV，5% 显存留给激活/图） | **0.95**（同上） |
 | P max-num-batched-tokens | **4096**（A3 DCP16 下保持；可覆盖） | **4096**（同上） |
 | D max-num-batched-tokens | 1024 | 1024 |
 | P HCCL_BUFFSIZE | **4096 MB**（A3 默认；给 KV 腾空间） | **4096 MB** |
 | D HCCL_BUFFSIZE | **2560 MB** | **2560 MB**（DSpark K7/EP16 实测需 2240 MB） |
 | D additional-config | `enable_cpu_binding / multistream_overlap_shared_expert / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / recompute_scheduler_enable / ascend_compilation_config{npugraph_ex,static_kernel,super_kernel}` | `enable_cpu_binding / multistream_overlap_shared_expert / recompute_scheduler_enable / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / ascend_compilation_config{npugraph_ex}` |
-| D cudagraph capture sizes | `[1,2,3,4,8,16,32,60,64]` FULL_DECODE_ONLY | `[7,8,14,16,21,24,28,32,35,42,48,56,64,70,96,98,128,133,192,196,256]` FULL_DECODE_ONLY（砍掉 >256 省图捕获显存；更大 batch 走 eager） |
+| D cudagraph capture sizes | `[1,2,3,4,8,16,32,60,64]` FULL_DECODE_ONLY | `[7,8,14,16,21,24,28,32,35,42,48,56,64,70,96,98,128,133,192,196,256]` FULL_DECODE_ONLY（砍掉 >256 省图捕获显存；更大 batch 走 eager；配合 D util=0.95 留图捕获余量） |
 
 > `VLLM_KV_CACHE_LAYOUT=BLHNC`：DCP=16 要求 block-outer 布局（valid layouts: BLNHC/BLHNC），HND alias LBHNC 不满足；BLHNC 即 block-outer 的 HND，Mooncake base_worker 接受 `LBHNC/HND/BLHNC`。
 
