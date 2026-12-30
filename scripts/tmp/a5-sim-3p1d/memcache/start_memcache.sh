@@ -83,24 +83,29 @@ sudo kubectl exec -n "$NS" "$META_POD" -- env RUN_DIR="$RUN_DIR" bash -lc '
   echo "meta started pid=$(cat "$PIDF") log=$LOGF"
 ' || { log "[ERR] MetaService start failed"; exit 1; }
 
-log "wait MetaService listening ports ${META_PORT}/${CONFIG_PORT} ..."
+log "wait MetaService TCP ports ${META_IP}:${META_PORT}/${CONFIG_PORT} ..."
 meta_ok=0
 for i in $(seq 1 60); do
-  if sudo kubectl exec -n "$NS" "$META_POD" -- bash -lc "ss -ltn 2>/dev/null | grep -qE ':${META_PORT} ' && ss -ltn 2>/dev/null | grep -qE ':${CONFIG_PORT} '" 2>/dev/null; then
+  if sudo kubectl exec -n "$NS" "$META_POD" -- env META_IP="$META_IP" META_PORT="$META_PORT" CONFIG_PORT="$CONFIG_PORT" python3 -c '
+import os, socket
+for p in (int(os.environ["META_PORT"]), int(os.environ["CONFIG_PORT"])):
+    s = socket.create_connection((os.environ["META_IP"], p), 2)
+    s.close()
+' 2>/dev/null; then
     meta_ok=1; break
   fi
   sleep 1
 done
 if [ "$meta_ok" != 1 ]; then
-  log "[ERR] MetaService ports ${META_PORT}/${CONFIG_PORT} not listening in $META_POD"
+  log "[ERR] MetaService TCP ports ${META_IP}:${META_PORT}/${CONFIG_PORT} not reachable in $META_POD"
   log "---- $RUN_DIR/meta.log ----"; tail -40 "$RUN_DIR/meta.log" 2>/dev/null || true
   log "---- /var/log/memcache_hybrid/logs/mmc-meta.log ----"
-  sudo kubectl exec -n "$NS" "$META_POD" -- bash -lc "tail -40 /var/log/memcache_hybrid/logs/mmc-meta.log 2>/dev/null || true" 2>/dev/null || true
-  log "---- ss -ltn ----"
-  sudo kubectl exec -n "$NS" "$META_POD" -- bash -lc "ss -ltnp 2>/dev/null | grep -E '${META_PORT}|${CONFIG_PORT}|${METRICS_PORT}' || true" 2>/dev/null || true
+  sudo kubectl exec -n "$NS" "$META_POD" -- bash -lc "tail -60 /var/log/memcache_hybrid/logs/mmc-meta.log 2>/dev/null || true" 2>/dev/null || true
+  log "---- /proc/net/tcp listeners ----"
+  sudo kubectl exec -n "$NS" "$META_POD" -- bash -lc "cat /proc/net/tcp 2>/dev/null | head -30 || true" 2>/dev/null || true
   exit 1
 fi
-log "MetaService ports ${META_PORT}/${CONFIG_PORT} are listening"
+log "MetaService TCP ports ${META_IP}:${META_PORT}/${CONFIG_PORT} are reachable"
 
 for pod in $PODS; do
   log "start provider in $pod"
