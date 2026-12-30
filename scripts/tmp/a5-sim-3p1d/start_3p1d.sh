@@ -57,7 +57,7 @@ for pod in "$P0" "$P1" "$P2"; do
   run_in_pod "$pod" "$COMMON HCCL_IF_BASE_PORT='${pbase}' GPU_MEM_UTIL='${P_GPU_MEM_UTIL:-${GPU_MEM_UTIL:-}}' MAX_NUM_BATCHED_TOKENS='${P_MAX_NUM_BATCHED_TOKENS:-${MAX_NUM_BATCHED_TOKENS:-}}' HCCL_BUFFSIZE='${P_HCCL_BUFFSIZE:-${HCCL_BUFFSIZE:-}}' BLOCK_SIZE='${P_BLOCK_SIZE:-${BLOCK_SIZE:-}}' KV_DTYPE='${P_KV_DTYPE:-${KV_DTYPE:-}}' INDEXER_KV_DTYPE='${P_INDEXER_KV_DTYPE:-${INDEXER_KV_DTYPE:-}}' bash '$DEPLOY/run_prefill.sh'" || { log "[ERR] start P failed on $pod"; exit 1; }
 done
 
-log "===== start D on $D0 (arm=$ARM, DP=4, TP=4, 4 ranks x 4 cards, EP=16, ports ${D_PORT_BASE}-$((D_PORT_BASE + D_DP - 1))) ====="
+log "===== start D on $D0 (arm=$ARM, DP=$D_DP, TP=${TP:-16}, DCP=16, ports ${D_PORT_BASE}-$((D_PORT_BASE + D_DP - 1))) ====="
 run_in_pod "$D0" "$COMMON HCCL_IF_BASE_PORT_BASE='${D_HCCL_IF_BASE_PORT_BASE:-50000}' GPU_MEM_UTIL='${D_GPU_MEM_UTIL:-${GPU_MEM_UTIL:-}}' MAX_NUM_BATCHED_TOKENS='${D_MAX_NUM_BATCHED_TOKENS:-${MAX_NUM_BATCHED_TOKENS:-}}' HCCL_BUFFSIZE='${D_HCCL_BUFFSIZE:-${HCCL_BUFFSIZE:-}}' BLOCK_SIZE='${D_BLOCK_SIZE:-${BLOCK_SIZE:-}}' KV_DTYPE='${D_KV_DTYPE:-${KV_DTYPE:-}}' INDEXER_KV_DTYPE='${D_INDEXER_KV_DTYPE:-${INDEXER_KV_DTYPE:-}}' DP='${D_DP}' TP='${TP:-16}' bash '$DEPLOY/run_decode.sh'" || { log "[ERR] start D failed"; exit 1; }
 
 log "===== wait readiness ====="
