@@ -7,13 +7,16 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
 unset LOCAL_RANK
 
 ARM="${ARM:-dspark}"
-DP="${DP:-4}"
-TP="${TP:-4}"
+DP="${DP:-1}"
+TP="${TP:-16}"
+DCP="${DCP:-16}"
+CP_INTERLEAVE="${CP_INTERLEAVE:-128}"
 PORT_BASE="${PORT_BASE:-7600}"
 DP_RPC_PORT="${DP_RPC_PORT:-12362}"
 KV_PORT="${KV_PORT:-30500}"
 ENGINE_ID="${ENGINE_ID:-1}"
 PREFILL_DP="${PREFILL_DP:-1}"
+PREFILL_TP="${PREFILL_TP:-4}"
 DEPLOY="${DEPLOY:-$(cd "$(dirname "$0")" && pwd)}"
 POD_IP="${POD_IP:-$(hostname -i 2>/dev/null | awk '{print $1}')}"
 [[ -n "$POD_IP" ]] || POD_IP="$(ip -4 -o addr show 2>/dev/null | awk '{split($4,a,"/"); if (a[1] !~ /^127\./) {print a[1]; exit}}')"
@@ -22,15 +25,15 @@ WEIGHTS="${WEIGHTS:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_
 DRAFT_MODEL="${DRAFT_MODEL:-/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/checkpoints/checkpoint_best}"
 SERVED_MODEL="${SERVED_MODEL:-xing4_285b}"
 QUANTIZATION="${QUANTIZATION:-}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-172032}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
 
 if [[ "$ARM" == "mtp" ]]; then
   GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.98}"
   MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-1024}"
   HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-2560}"
-HCCL_IF_BASE_PORT_BASE="${HCCL_IF_BASE_PORT_BASE:-58000}"
-export HCCL_IF_BASE_PORT_STEP=100
+HCCL_IF_BASE_PORT_BASE="${HCCL_IF_BASE_PORT_BASE:-50000}"
+export HCCL_IF_BASE_PORT_STEP=500
   BLOCK_SIZE="${BLOCK_SIZE:-128}"
   KV_DTYPE="${KV_DTYPE:-}"
   INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-}"
@@ -91,7 +94,7 @@ KV_CFG="{
   \"kv_port\": \"${KV_PORT}\",
   \"engine_id\": \"${ENGINE_ID}\",
   \"kv_connector_extra_config\": {
-    \"prefill\": {\"dp_size\": ${PREFILL_DP}, \"tp_size\": ${TP}},
+    \"prefill\": {\"dp_size\": ${PREFILL_DP}, \"tp_size\": ${PREFILL_TP}},
     \"decode\": {\"dp_size\": ${DP}, \"tp_size\": ${TP}}
   }
 }"
@@ -109,17 +112,18 @@ for r in $(seq 0 $((DP - 1))); do
   port=$((PORT_BASE + r))
   devs="$(seq -s, $((r * TP)) $((r * TP + TP - 1)))"
   log_file="$LOG_DIR/decode_${POD_IP}_${port}.log"
-  echo "[D] arm=$ARM rank=$r/$DP ip=$POD_IP nic=$NIC_NAME port=$port tp=$TP ep=$((DP*TP)) devices=$devs weights=$WEIGHTS quantization='${QUANTIZATION}' kv_dtype='${KV_DTYPE}' indexer_kv_dtype='${INDEXER_KV_DTYPE}' kv_cache_layout=$VLLM_KV_CACHE_LAYOUT max_model_len=$MAX_MODEL_LEN max_num_batched_tokens=$MAX_NUM_BATCHED_TOKENS max_num_seqs=$MAX_NUM_SEQS block_size=$BLOCK_SIZE hccl_buffsize=$HCCL_BUFFSIZE gpu_mem_util=$GPU_MEM_UTIL per_group=${VLLM_PER_GROUP_KV_POOLS:-0} log=$log_file" >> "$log_file"
+  echo "[D] arm=$ARM rank=$r/$DP ip=$POD_IP nic=$NIC_NAME port=$port tp=$TP ep=$((DP*TP)) dcp=$DCP cp_interleave=$CP_INTERLEAVE devices=$devs weights=$WEIGHTS quantization='${QUANTIZATION}' kv_dtype='${KV_DTYPE}' indexer_kv_dtype='${INDEXER_KV_DTYPE}' kv_cache_layout=$VLLM_KV_CACHE_LAYOUT max_model_len=$MAX_MODEL_LEN max_num_batched_tokens=$MAX_NUM_BATCHED_TOKENS max_num_seqs=$MAX_NUM_SEQS block_size=$BLOCK_SIZE hccl_buffsize=$HCCL_BUFFSIZE gpu_mem_util=$GPU_MEM_UTIL per_group=${VLLM_PER_GROUP_KV_POOLS:-0} log=$log_file" >> "$log_file"
   export HCCL_IF_BASE_PORT="$((HCCL_IF_BASE_PORT_BASE + r * 1000))"
+  DP_ARGS=()
+  if [[ "$DP" -gt 1 ]]; then DP_ARGS=(--data-parallel-size "$DP" --data-parallel-rank "$r" --data-parallel-address "$POD_IP" --data-parallel-rpc-port "$DP_RPC_PORT"); fi
   ASCEND_RT_VISIBLE_DEVICES="$devs" nohup vllm serve "$WEIGHTS" \
     --host "$POD_IP" \
     --port "$port" \
-    --data-parallel-size "$DP" \
-    --data-parallel-rank "$r" \
-    --data-parallel-address "$POD_IP" \
-    --data-parallel-rpc-port "$DP_RPC_PORT" \
+    "${DP_ARGS[@]}" \
     --tensor-parallel-size "$TP" \
     --prefill-context-parallel-size 1 \
+    --decode-context-parallel-size "$DCP" \
+    --cp-kv-cache-interleave-size "$CP_INTERLEAVE" \
     --enable-expert-parallel \
     --seed 1024 \
     --served-model-name "$SERVED_MODEL" \

@@ -1,8 +1,8 @@
 # A5(950) 仿真 3P1D：MTP5 vs DSpark（tp=4/pcp=4，并发 64）
 
 > 目标：在 A3 4 节点（每 pod 16 卡）上按下面拓扑对比 MTP5 与 DSpark，模拟 A5(950) 的部署形态：
-> - **P**：3 个 pod，每 pod 1 个实例，16 卡全用 → `tp=4, pcp=4, dp=1`，EP=16，端口 7100。
-> - **D**：1 个 pod，起 4 个 DP rank，每个 rank `tp=4`（4 卡）→ `tp=4, dp=4, pcp=1`，EP=16，端口 7600-7603，DP RPC 12362。
+> - **P**：3 个 pod，每 pod 1 个实例，16 卡全用 → `tp=4, pcp=4, dp=1, dcp=16`，EP=16，端口 7100。
+> - **D**：1 个 pod，1 个引擎，16 卡全用 → `tp=16, dp=1, pcp=1, dcp=16`，EP=16，端口 7600，DP RPC 12362。
 > - 并发：引擎 `max_num_seqs=64`，回放 `CONCURRENT=64`。
 > - 代码：**MTP 用基础镜像代码（vllm-ascend `006059699` / vllm `0d296ae037`）**；**DSpark 用 per-group 之后的代码（vllm-ascend `5af2620a2` / vllm `678841e064`（feat 分支纯 DSpark 基线））**。四个 pod 的基础镜像是同一个 `vllm-ascend:vllm_v0.35.0_ascend_main_v2`；所谓“换镜像”在不用删 pod 的前提下等价于在 4 个 pod 内 `git fetch + git checkout -f` 到对应 commit（`deploy_code.sh` 完成）。
 
@@ -25,11 +25,11 @@
 |---|---|---|
 | 权重（BF16，未量化） | `/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindex_kv_share_1m_8_261207_5000_hf` | 同左 |
 | 量化 | 无（不传 `--quantization`；A3 用不了 mxfp4） | 同左 |
-| max_model_len | **172032**（A3 BF16 上限约 174336；可用 `MAX_MODEL_LEN` 覆盖） | **172032**（同左） |
+| max_model_len | **262144**（D/P 都 DCP=16 切 KV，BF16 可放下） | **262144**（同左） |
 | max_num_seqs | 64 | 64 |
 | speculative | `{"method":"mtp","num_speculative_tokens":5,"enforce_eager":true}` | `{"method":"dspark","num_speculative_tokens":7,"draft_decode_context_parallel_size":1,"model":"<1221 checkpoint_best>"}` |
 | KV dtype | **不传（BF16 KV）**：A3 不支持 FP8_ATTENTION，`vllm_ascend/platform.py` 会 assert；950 的 fp8 KV 只能 A5 用 | 不传（默认 BF16 KV，同 950 DSpark） |
-| block-size | P 32 / D 128 | P 128 / D 128 |
+| block-size | P 128 / D 128 | P 128 / D 128 |
 | prefix caching | 开 | 开 |
 | per-group / FUSE | 均关 | `VLLM_PER_GROUP_KV_POOLS=1`、`PROMPT_LEN=65536`、`DEMAND_SCALE=0.5`、`VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1` |
 | P gpu util | 0.92 | 0.93 |

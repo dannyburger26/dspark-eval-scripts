@@ -12,7 +12,7 @@ P1="${P1:-tele-4nodes-1m-pnode-yfb-mtp-nocache-worker-0}"
 P2="${P2:-tele-4nodes-1m-dnode-yfb-mtp-nocache-master-0}"
 D0="${D0:-tele-4nodes-1m-dnode-yfb-mtp-nocache-worker-0}"
 ARM="${ARM:-dspark}"
-D_DP="${D_DP:-4}"
+D_DP="${D_DP:-1}"
 D_PORT_BASE="${D_PORT_BASE:-7600}"
 PROXY_PORT="${PROXY_PORT:-8000}"
 TAIL_LINES="${TAIL_LINES:-60}"
@@ -58,7 +58,7 @@ for pod in "$P0" "$P1" "$P2"; do
 done
 
 log "===== start D on $D0 (arm=$ARM, DP=4, TP=4, 4 ranks x 4 cards, EP=16, ports ${D_PORT_BASE}-$((D_PORT_BASE + D_DP - 1))) ====="
-run_in_pod "$D0" "$COMMON HCCL_IF_BASE_PORT_BASE='${D_HCCL_IF_BASE_PORT_BASE:-58000}' GPU_MEM_UTIL='${D_GPU_MEM_UTIL:-${GPU_MEM_UTIL:-}}' MAX_NUM_BATCHED_TOKENS='${D_MAX_NUM_BATCHED_TOKENS:-${MAX_NUM_BATCHED_TOKENS:-}}' HCCL_BUFFSIZE='${D_HCCL_BUFFSIZE:-${HCCL_BUFFSIZE:-}}' BLOCK_SIZE='${D_BLOCK_SIZE:-${BLOCK_SIZE:-}}' KV_DTYPE='${D_KV_DTYPE:-${KV_DTYPE:-}}' INDEXER_KV_DTYPE='${D_INDEXER_KV_DTYPE:-${INDEXER_KV_DTYPE:-}}' DP='${D_DP}' TP='${TP:-4}' bash '$DEPLOY/run_decode.sh'" || { log "[ERR] start D failed"; exit 1; }
+run_in_pod "$D0" "$COMMON HCCL_IF_BASE_PORT_BASE='${D_HCCL_IF_BASE_PORT_BASE:-50000}' GPU_MEM_UTIL='${D_GPU_MEM_UTIL:-${GPU_MEM_UTIL:-}}' MAX_NUM_BATCHED_TOKENS='${D_MAX_NUM_BATCHED_TOKENS:-${MAX_NUM_BATCHED_TOKENS:-}}' HCCL_BUFFSIZE='${D_HCCL_BUFFSIZE:-${HCCL_BUFFSIZE:-}}' BLOCK_SIZE='${D_BLOCK_SIZE:-${BLOCK_SIZE:-}}' KV_DTYPE='${D_KV_DTYPE:-${KV_DTYPE:-}}' INDEXER_KV_DTYPE='${D_INDEXER_KV_DTYPE:-${INDEXER_KV_DTYPE:-}}' DP='${D_DP}' TP='${TP:-16}' bash '$DEPLOY/run_decode.sh'" || { log "[ERR] start D failed"; exit 1; }
 
 log "===== wait readiness ====="
 ok=0; dok=0
@@ -83,8 +83,8 @@ if [[ "${total:-0}" -ne "$want" ]]; then
   exit 1
 fi
 
-log "===== start proxy in $P0 on ${PROXY_PORT} (3 P:7100 -> 4 D:${D_PORT_BASE}-$((D_PORT_BASE + D_DP - 1))) ====="
-run_in_pod "$P0" "cd '$DEPLOY' && nohup python3 '$DEPLOY/pd_proxy.py' --host 0.0.0.0 --port '$PROXY_PORT' --prefiller-hosts ${IP[$P0]} ${IP[$P1]} ${IP[$P2]} --prefiller-ports 7100 7100 7100 --decoder-hosts ${IP[$D0]} ${IP[$D0]} ${IP[$D0]} ${IP[$D0]} --decoder-ports 7600 7601 7602 7603 > '$DEPLOY/logs/proxy_${IP[$P0]}.log' 2>&1 < /dev/null & echo \$! > '$DEPLOY/logs/proxy.pid'; sleep 2; cat '$DEPLOY/logs/proxy.pid'" || { log "[ERR] proxy start failed"; exit 1; }
+log "===== start proxy in $P0 on ${PROXY_PORT} (3 P:7100 -> D:${D_PORT_BASE}-$((D_PORT_BASE + D_DP - 1))) ====="
+run_in_pod "$P0" "cd '$DEPLOY' && nohup python3 '$DEPLOY/pd_proxy.py' --host 0.0.0.0 --port '$PROXY_PORT' --prefiller-hosts ${IP[$P0]} ${IP[$P1]} ${IP[$P2]} --prefiller-ports 7100 7100 7100 --decoder-hosts $(printf '%s ' $(seq 1 $D_DP | sed "s/.*/${IP[$D0]}/")) --decoder-ports $(seq -s ' ' 7600 $((7600 + D_DP - 1))) > '$DEPLOY/logs/proxy_${IP[$P0]}.log' 2>&1 < /dev/null & echo \$! > '$DEPLOY/logs/proxy.pid'; sleep 2; cat '$DEPLOY/logs/proxy.pid'" || { log "[ERR] proxy start failed"; exit 1; }
 for i in $(seq 1 20); do
   code="$(http_code "http://${IP[$P0]}:${PROXY_PORT}/healthcheck")"
   [[ "$code" == "200" ]] && break
