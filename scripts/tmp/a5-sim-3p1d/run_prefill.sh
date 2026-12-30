@@ -12,6 +12,7 @@ PCP="${PCP:-4}"
 DP="${DP:-1}"
 PORT="${PORT:-7100}"
 KV_PORT="${KV_PORT:-40200}"
+LOOKUP_RPC_PORT="${LOOKUP_RPC_PORT:-0}"
 ENGINE_ID="${ENGINE_ID:-2}"
 DECODE_DP="${DECODE_DP:-1}"
 DECODE_TP="${DECODE_TP:-16}"
@@ -30,16 +31,16 @@ MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
 
 if [[ "$ARM" == "mtp" ]]; then
   GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.92}"
-  MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
-  HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-4096}"
+  MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-16384}"
+  HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-2048}"
   BLOCK_SIZE="${BLOCK_SIZE:-128}"
   KV_DTYPE="${KV_DTYPE:-}"
   INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-}"
   SPEC_CFG='{"method": "mtp", "num_speculative_tokens": 5, "enforce_eager": true}'
 else
   GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.93}"
-  MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
-  HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-4096}"
+  MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-16384}"
+  HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-2048}"
   BLOCK_SIZE="${BLOCK_SIZE:-128}"
   KV_DTYPE="${KV_DTYPE:-}"
   INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-}"
@@ -73,31 +74,54 @@ export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export VLLM_ENGINE_READY_TIMEOUT_S=1800
 export PYTHONHASHSEED=0
 export XING4_0_PLUGIN_OVERRIDE=1
-export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-BLHNC}"
+unset VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK
+# 按用户要求不显式设置 KV layout，由引擎自动解析
+unset VLLM_KV_CACHE_LAYOUT
 export PYTHONPATH="/vllm-workspace/vllm-ascend:/vllm-workspace/vllm:${PYTHONPATH:-}"
+# AscendStoreConnector (MemCache) env (same as 950/A3 2-node reference)
+export PYTHON_ROOT="${PYTHON_ROOT:-/usr/local/python3.12.16}"
+export INSTALL_PATH="${INSTALL_PATH:-${PYTHON_ROOT}/lib/python3.12/site-packages/memcache_hybrid/}"
+export MMC_CONFIG_PATH="${MMC_CONFIG_PATH:-/mnt/tdsc-rw/huawei/yl/xing4.1_285B_TA/mmc}"
+export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-${MMC_CONFIG_PATH}/mmc-local.conf}"
+export LD_LIBRARY_PATH="${INSTALL_PATH}lib:${PYTHON_LIB_DIR:-}:${LD_LIBRARY_PATH:-}"
+if [[ -z "${ASCEND_LOCAL_COMM_RES:-}" ]]; then export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'; fi
 
 if [[ "$ARM" == "dspark" ]]; then
   export VLLM_ASCEND_FUSE_SFA_DCP_METADATA="${VLLM_ASCEND_FUSE_SFA_DCP_METADATA:-1}"
   export VLLM_PER_GROUP_KV_POOLS="${VLLM_PER_GROUP_KV_POOLS:-1}"
   export VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN="${VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN:-65536}"
   export VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE="${VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE:-0.5}"
-  # A3 64GB + BF16: P per-rank KV budget is ~5.65 GiB (D ~18 GiB), while
-  # per-group pools reserve 64 x 65536 tokens (~36 GiB/rank): impossible.
-  # Explicitly allow fallback to the shared KV pool (logs a warning);
-  # on A5 96GB the private pools are still used.
-  export VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK="${VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK:-1}"
 else
-  unset VLLM_ASCEND_FUSE_SFA_DCP_METADATA VLLM_PER_GROUP_KV_POOLS VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK
+  unset VLLM_ASCEND_FUSE_SFA_DCP_METADATA VLLM_PER_GROUP_KV_POOLS VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE
 fi
 
 KV_CFG="{
-  \"kv_connector\": \"MooncakeConnectorV2\",
+  \"kv_connector\": \"MultiConnector\",
   \"kv_role\": \"kv_producer\",
   \"kv_port\": \"${KV_PORT}\",
   \"engine_id\": \"${ENGINE_ID}\",
   \"kv_connector_extra_config\": {
-    \"prefill\": {\"dp_size\": ${DP}, \"tp_size\": ${TP}},
-    \"decode\": {\"dp_size\": ${DECODE_DP}, \"tp_size\": ${DECODE_TP}}
+    \"connectors\": [
+      {
+        \"kv_connector\": \"MooncakeConnectorV2\",
+        \"kv_role\": \"kv_producer\",
+        \"kv_port\": \"${KV_PORT}\",
+        \"kv_connector_extra_config\": {
+          \"prefill\": {\"dp_size\": ${DP}, \"tp_size\": ${TP}},
+          \"decode\": {\"dp_size\": ${DECODE_DP}, \"tp_size\": ${DECODE_TP}}
+        }
+      },
+      {
+        \"kv_connector\": \"AscendStoreConnector\",
+        \"kv_role\": \"kv_producer\",
+        \"kv_connector_extra_config\": {
+          \"lookup_rpc_port\": \"${LOOKUP_RPC_PORT}\",
+          \"backend\": \"memcache\",
+          \"use_layerwise\": true,
+          \"layerwise_prefetch_layers\": 3
+        }
+      }
+    ]
   }
 }"
 
@@ -115,7 +139,7 @@ if [[ -n "$INDEXER_KV_DTYPE" ]]; then ATTN_ARGS+=(--attention-config "{\"indexer
 ADD_CFG='{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "enable_mlapo": true, "enable_shared_expert_dp": true, "enable_fused_mc2": 1, "ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": true, "enable_super_kernel": true}, "scheduler_config": {"recompute_scheduler_enable": true}}'
 
 cd "$DEPLOY" || exit 1
-echo "[P] arm=$ARM ip=$POD_IP nic=$NIC_NAME tp=$TP pcp=$PCP dp=$DP ep=$((TP*PCP*DP)) dcp=$DCP cp_interleave=$CP_INTERLEAVE port=$PORT weights=$WEIGHTS quantization='${QUANTIZATION}' kv_dtype='${KV_DTYPE}' indexer_kv_dtype='${INDEXER_KV_DTYPE}' kv_cache_layout=$VLLM_KV_CACHE_LAYOUT max_model_len=$MAX_MODEL_LEN max_num_batched_tokens=$MAX_NUM_BATCHED_TOKENS max_num_seqs=$MAX_NUM_SEQS block_size=$BLOCK_SIZE hccl_buffsize=$HCCL_BUFFSIZE gpu_mem_util=$GPU_MEM_UTIL per_group=${VLLM_PER_GROUP_KV_POOLS:-0} log=$LOG_FILE" >> "$LOG_FILE"
+echo "[P] arm=$ARM ip=$POD_IP nic=$NIC_NAME tp=$TP pcp=$PCP dp=$DP ep=$((TP*PCP*DP)) dcp=$DCP cp_interleave=$CP_INTERLEAVE port=$PORT weights=$WEIGHTS quantization='${QUANTIZATION}' kv_dtype='${KV_DTYPE}' indexer_kv_dtype='${INDEXER_KV_DTYPE}' kv_cache_layout=${VLLM_KV_CACHE_LAYOUT:-auto} max_model_len=$MAX_MODEL_LEN max_num_batched_tokens=$MAX_NUM_BATCHED_TOKENS max_num_seqs=$MAX_NUM_SEQS block_size=$BLOCK_SIZE hccl_buffsize=$HCCL_BUFFSIZE gpu_mem_util=$GPU_MEM_UTIL per_group=${VLLM_PER_GROUP_KV_POOLS:-0} log=$LOG_FILE" >> "$LOG_FILE"
 
 nohup vllm serve "$WEIGHTS" \
   --host "$POD_IP" \
