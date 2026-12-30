@@ -48,7 +48,7 @@ else
   KV_DTYPE="${KV_DTYPE:-}"
   INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-}"
   SPEC_CFG="{\"method\": \"dspark\", \"num_speculative_tokens\": 7, \"draft_decode_context_parallel_size\": 1, \"model\": \"${DRAFT_MODEL}\"}"
-  CAPTURE_SIZES='[7, 8, 14, 16, 21, 24, 28, 32, 35, 42, 48, 56, 64, 70, 96, 98, 128, 133, 192, 196, 256, 259, 385, 448, 512]'
+  CAPTURE_SIZES='[7, 8, 14, 16, 21, 24, 28, 32, 35, 42, 48, 56, 64, 70, 96, 98, 128, 133, 192, 196, 256]'
   ADD_CFG='{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "recompute_scheduler_enable": true, "enable_mlapo": true, "enable_shared_expert_dp": true, "enable_fused_mc2": 1, "ascend_compilation_config": {"enable_npugraph_ex": true}, "scheduler_config": {"recompute_scheduler_enable": true}}'
 fi
 COMPILE_CFG="{\"cudagraph_capture_sizes\": ${CAPTURE_SIZES}, \"cudagraph_mode\": \"FULL_DECODE_ONLY\"}"

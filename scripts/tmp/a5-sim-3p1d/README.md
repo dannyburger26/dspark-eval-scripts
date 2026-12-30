@@ -39,7 +39,7 @@
 | P HCCL_BUFFSIZE | **4096 MB**（A3 默认；给 KV 腾空间） | **4096 MB** |
 | D HCCL_BUFFSIZE | **2560 MB** | **2560 MB**（DSpark K7/EP16 实测需 2240 MB） |
 | D additional-config | `enable_cpu_binding / multistream_overlap_shared_expert / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / recompute_scheduler_enable / ascend_compilation_config{npugraph_ex,static_kernel,super_kernel}` | `enable_cpu_binding / multistream_overlap_shared_expert / recompute_scheduler_enable / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / ascend_compilation_config{npugraph_ex}` |
-| D cudagraph capture sizes | `[1,2,3,4,8,16,32,60,64]` FULL_DECODE_ONLY | `[7,8,14,16,21,24,28,32,35,42,48,56,64,70,96,98,128,133,192,196,256,259,385,448,512]` FULL_DECODE_ONLY |
+| D cudagraph capture sizes | `[1,2,3,4,8,16,32,60,64]` FULL_DECODE_ONLY | `[7,8,14,16,21,24,28,32,35,42,48,56,64,70,96,98,128,133,192,196,256]` FULL_DECODE_ONLY（无 DCP+BF16 下砍掉 >256 省图捕获显存；更大 batch 走 eager） |
 
 > `VLLM_KV_CACHE_LAYOUT=HND`：无 DCP（DCP=1），TP=16 的 DSpark draft GQA 每 rank 1 个 KV head、P TP4 每 rank 4 个 KV head，HND 走向量化的 head 分片路径；MTP MLA 在 HND 下字节等价。
 
