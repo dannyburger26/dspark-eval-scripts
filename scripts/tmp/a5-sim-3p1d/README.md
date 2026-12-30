@@ -41,7 +41,7 @@
 | D additional-config | `enable_cpu_binding / multistream_overlap_shared_expert / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / recompute_scheduler_enable / ascend_compilation_config{npugraph_ex,static_kernel,super_kernel}` | `enable_cpu_binding / multistream_overlap_shared_expert / recompute_scheduler_enable / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / ascend_compilation_config{npugraph_ex}` |
 | D cudagraph capture sizes | `[1,2,3,4,8,16,32,60,64]` FULL_DECODE_ONLY | `[7,8,14,16,21,24,28,32,35,42,48,56,64,70,96,98,128,133,192,196,256,259,385,448,512]` FULL_DECODE_ONLY |
 
-> `VLLM_KV_CACHE_LAYOUT=HND`：TP=4 时 DSpark draft GQA 每 rank 4 个 KV head，走 HND head 分片；之前 TP=1 的多 head NHD 修复只适用于 TP=1。MTP 目标 MLA 在 HND 下字节等价，统一设 HND。
+> `VLLM_KV_CACHE_LAYOUT=BLHNC`：DCP16 要求 block-outer 布局（valid layouts: BLNHC/BLHNC），HND alias LBHNC 不满足；BLHNC 即 block-outer 的 HND，Mooncake base_worker 接受 `LBHNC/HND/BLHNC`。
 
 ## 和 950(A5) 原配置的已知差异（模拟口径要记住）
 
