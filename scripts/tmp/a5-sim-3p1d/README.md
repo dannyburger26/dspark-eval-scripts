@@ -25,21 +25,21 @@
 |---|---|---|
 | 权重（BF16，未量化） | `/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_id1_s2_mtpshare5_mtpindex_kv_share_1m_8_261207_5000_hf` | 同左 |
 | 量化 | 无（不传 `--quantization`；A3 用不了 mxfp4） | 同左 |
-| max_model_len | **262144**（无 DCP，靠 D TP16 摊薄权重） | **262144**（同左） |
+| max_model_len | **262144**（DCP=16 + BLHNC，A3 BF16 下无 DCP 放不下） | **262144**（同左） |
 | max_num_seqs | 64 | 64 |
 | speculative | `{"method":"mtp","num_speculative_tokens":5,"enforce_eager":true}` | `{"method":"dspark","num_speculative_tokens":7,"draft_decode_context_parallel_size":1,"model":"<1221 checkpoint_best>"}` |
 | KV dtype | **不传（BF16 KV）**：A3 不支持 FP8_ATTENTION，`vllm_ascend/platform.py` 会 assert；950 的 fp8 KV 只能 A5 用 | 不传（默认 BF16 KV，同 950 DSpark） |
 | block-size | P 128 / D 128 | P 128 / D 128 |
 | prefix caching | 开 | 开 |
-| per-group / FUSE | 均关 | `VLLM_PER_GROUP_KV_POOLS=1`、`PROMPT_LEN=65536`、`DEMAND_SCALE=0.5`、`VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1` |
+| per-group / FUSE | 均关 | `VLLM_PER_GROUP_KV_POOLS=1`、`PROMPT_LEN=65536`、`DEMAND_SCALE=0.5`、`VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK=1`、`VLLM_ASCEND_FUSE_SFA_DCP_METADATA=1`（A3 上 private pools 放不下 64×65536，自动回退 shared pool 并告警） |
 | P gpu util | 0.92 | 0.93 |
 | D gpu util | 0.98 | 0.98 |
-| P max-num-batched-tokens | **4096**（A3 无 DCP 时省显存；可覆盖） | **4096**（同上） |
+| P max-num-batched-tokens | **4096**（A3 DCP16 下保持；可覆盖） | **4096**（同上） |
 | D max-num-batched-tokens | 1024 | 1024 |
 | P HCCL_BUFFSIZE | **4096 MB**（A3 默认；给 KV 腾空间） | **4096 MB** |
 | D HCCL_BUFFSIZE | **2560 MB** | **2560 MB**（DSpark K7/EP16 实测需 2240 MB） |
 | D additional-config | `enable_cpu_binding / multistream_overlap_shared_expert / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / recompute_scheduler_enable / ascend_compilation_config{npugraph_ex,static_kernel,super_kernel}` | `enable_cpu_binding / multistream_overlap_shared_expert / recompute_scheduler_enable / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / ascend_compilation_config{npugraph_ex}` |
-| D cudagraph capture sizes | `[1,2,3,4,8,16,32,60,64]` FULL_DECODE_ONLY | `[7,8,14,16,21,24,28,32,35,42,48,56,64,70,96,98,128,133,192,196,256]` FULL_DECODE_ONLY（无 DCP+BF16 下砍掉 >256 省图捕获显存；更大 batch 走 eager） |
+| D cudagraph capture sizes | `[1,2,3,4,8,16,32,60,64]` FULL_DECODE_ONLY | `[7,8,14,16,21,24,28,32,35,42,48,56,64,70,96,98,128,133,192,196,256]` FULL_DECODE_ONLY（砍掉 >256 省图捕获显存；更大 batch 走 eager） |
 
 > `VLLM_KV_CACHE_LAYOUT=BLHNC`：DCP=16 要求 block-outer 布局（valid layouts: BLNHC/BLHNC），HND alias LBHNC 不满足；BLHNC 即 block-outer 的 HND，Mooncake base_worker 接受 `LBHNC/HND/BLHNC`。
 
@@ -50,6 +50,8 @@
 3. **HCCL_BUFFSIZE 和 P max-num-batched-tokens**：950 是 P 16384 + HCCL 2048（A5 96GB）；A3 是 64GB 且 EP16 的 `moe_distribute_dispatch_v2` 窗口按 EP 总 token 放大，默认先用 P 8192 + HCCL 8192MB。要完全贴 950 的 16384 可尝试 `P_MAX_NUM_BATCHED_TOKENS=16384 P_HCCL_BUFFSIZE=12288`，但可能 OOM/窗口断言，不行就回默认。
 4. **A3 是 64GB 卡、eno0**，A5(950DT) 是 96GB 卡、bond4；绝对数值不可直接等同，重点看 MTP/DSpark 在同一 A3 拓扑下的相对差。
 5. 950 MTP5 的 `P block-size=32 / D=128` 保留；但 **A3 不支持 `FP8_ATTENTION`**（platform.py 的 `assert get_current_hardware_profile().supports(FP8_ATTENTION)`），因此 MTP 两臂的 KV dtype 改为不传（BF16 KV）。这是相对 A5 的已知差异。
+6. **DCP=16 + BLHNC（两臂 P/D 均开）**：A3 64GB + BF16 下，P 无 DCP 时 262144 需 17.16 GiB KV、可用仅 6.47 GiB（估算最大 98816）；D 无 DCP 时 `capture_model` OOM。开启 DCP16 后 target MLA KV 按 16 卡切分，262144 可放下；这是相对 950（无 DCP）的已知差异。P 仍保留 `PCP=4`（`DCP = PCP*TP = 16`）。
+7. **DSpark per-group 在 A3 上自动回退 shared pool**：`PROMPT_LEN=65536` + 64 并发要求每个 rank 约 36.16 GiB KV（P 预算 5.65 GiB，只够约 9 并发；D 也远不够 36 GiB），因此 DSpark 臂设置 `VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK=1`，启动时告警并退回 shared KV pool。这保证服务能起、能对比 MTP vs DSpark 的投机解码，但 **A3 上不是 per-group 私有池行为**；要在 A3 验证真正的 per-group 需要更大显存/更低并发或更短 working set。
 
 ## 执行步骤（服务器，全部单行）
 
