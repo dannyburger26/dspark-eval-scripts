@@ -42,7 +42,9 @@
 | D additional-config | `enable_cpu_binding / multistream_overlap_shared_expert / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / recompute_scheduler_enable / ascend_compilation_config{npugraph_ex,static_kernel,super_kernel}` | `enable_cpu_binding / multistream_overlap_shared_expert / recompute_scheduler_enable / enable_mlapo / enable_shared_expert_dp / enable_fused_mc2=1 / ascend_compilation_config{npugraph_ex}` |
 | D cudagraph capture sizes | `[1,2,3,4,8,16,32,60,64]` FULL_DECODE_ONLY | `[7,8,14,16,21,24,28,32,35,42,48,56,64,70,96,98,128,133,192,196,256]` FULL_DECODE_ONLY（砍掉 >256 省图捕获显存；更大 batch 走 eager；配合 D util=0.90 留 warmup/图捕获余量） |
 
-> **KV layout 不显式设置**（`unset VLLM_KV_CACHE_LAYOUT`）：由 `resolve_kv_cache_layout` 根据 DCP/connector 自动解析（DCP16 下只会选 block-outer 合法布局，具体以日志 `Using ... KV cache layout` 为准）。
+> **KV layout**：MTP 臂默认不显式设置（自动解析）；**DSpark 臂默认强制 `BLHNC`**（TP4 的 GQA draft 每 rank 有多个 KV head，MooncakeConnectorV2 在 NHD/LBNHC 下会报 `MooncakeConnector NHD requires exactly one KV head per TP rank`，因此 DSpark P/D 都需 block-outer HND 的 BLHNC）。
+>
+> **AscendStore 只在 P 侧启用**：A3 非 A5 设备的 decode KV pooling 需要 HDK >= 26.1.0，当前 D 侧启用 AscendStore 会报 `Decode KV pooling requires HDK 26.1.0 or later on non-A5 devices`。因此 `USE_ASCEND_STORE=1` 只作用于 P；D 默认仍只用 `MooncakeConnectorV2`（`USE_ASCEND_STORE_D=1` 可在升级 HDK 后重新打开）。
 >
 > **AscendStoreConnector（MemCache）**：`MultiConnector` 内嵌 `MooncakeConnectorV2` + `AscendStoreConnector`（memcache、use_layerwise=true、layerwise_prefetch_layers=3；P lookup=0、D lookup=5）。需要 pod 内能访问 `/mnt/tdsc-rw/huawei/yl/xing4.1_285B_TA/mmc/mmc-local.conf` 和 `/usr/local/python3.12.16/lib/python3.12/site-packages/memcache_hybrid`。
 

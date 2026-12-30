@@ -7,7 +7,8 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
 unset LOCAL_RANK
 
 ARM="${ARM:-dspark}"
-USE_ASCEND_STORE="${USE_ASCEND_STORE:-0}"
+# A3 非 A5 设备 decode 侧 AscendStore KV pooling 需要 HDK >= 26.1.0；默认 D 不启用
+USE_ASCEND_STORE="${USE_ASCEND_STORE_D:-0}"
 DP="${DP:-1}"
 TP="${TP:-16}"
 DCP="${DCP:-16}"
@@ -79,8 +80,14 @@ export VLLM_ENGINE_READY_TIMEOUT_S=1800
 export PYTHONHASHSEED=0
 export XING4_0_PLUGIN_OVERRIDE=1
 unset VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK
-# 按用户要求不显式设置 KV layout，由引擎自动解析
-unset VLLM_KV_CACHE_LAYOUT
+# KV layout：默认由引擎自动解析；DSpark 臂 TP4 的 GQA draft 每 rank 有多个 KV head，
+# MooncakeConnectorV2 在 NHD(LBNHC) 下要求每 TP rank 恰好 1 个 KV head，因此
+# DSpark 臂必须使用 block-outer HND 布局 BLHNC（覆盖为显式 BLHNC）。
+if [[ "$ARM" == "dspark" && -z "${VLLM_KV_CACHE_LAYOUT:-}" ]]; then
+  export VLLM_KV_CACHE_LAYOUT=BLHNC
+elif [[ -z "${VLLM_KV_CACHE_LAYOUT:-}" ]]; then
+  unset VLLM_KV_CACHE_LAYOUT
+fi
 export PYTHONPATH="/vllm-workspace/vllm-ascend:/vllm-workspace/vllm:${PYTHONPATH:-}"
 # AscendStoreConnector (MemCache) env (same as 950/A3 2-node reference)
 export PYTHON_ROOT="${PYTHON_ROOT:-/usr/local/python3.12.16}"
