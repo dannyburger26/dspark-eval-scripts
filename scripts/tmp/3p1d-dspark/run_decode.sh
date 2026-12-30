@@ -20,6 +20,7 @@ WEIGHTS="${WEIGHTS:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_
 DRAFT_MODEL="${DRAFT_MODEL:-/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/checkpoints/checkpoint_best}"
 SERVED_MODEL="${SERVED_MODEL:-TeleChat3-285B}"
 QUANTIZATION="${QUANTIZATION:-}"
+VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-HND}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-1024}"
@@ -45,6 +46,7 @@ export VLLM_USE_FASTOKENS=1
 export VLLM_USE_RUST_FRONTEND=0
 export VLLM_SERVER_DEV_MODE=1
 export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+export VLLM_KV_CACHE_LAYOUT
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export VLLM_ENGINE_READY_TIMEOUT_S=1800
 export PYTHONHASHSEED=0
@@ -75,7 +77,7 @@ for r in $(seq 0 $((DP - 1))); do
   port=$((PORT_BASE + r))
   devs="$(seq -s, $((r * TP)) $((r * TP + TP - 1)))"
   log_file="$LOG_DIR/decode_${POD_IP}_${port}.log"
-  echo "[D] rank=$r/$DP ip=$POD_IP nic=$NIC_NAME port=$port tp=$TP devices=$devs weights=$WEIGHTS quantization='${QUANTIZATION}' max_model_len=$MAX_MODEL_LEN gpu_mem_util=$GPU_MEM_UTIL max_num_batched_tokens=$MAX_NUM_BATCHED_TOKENS max_num_seqs=$MAX_NUM_SEQS hccl_buffsize=$HCCL_BUFFSIZE log=$log_file" >> "$log_file"
+  echo "[D] rank=$r/$DP ip=$POD_IP nic=$NIC_NAME port=$port tp=$TP devices=$devs weights=$WEIGHTS quantization='${QUANTIZATION}' kv_cache_layout=$VLLM_KV_CACHE_LAYOUT max_model_len=$MAX_MODEL_LEN gpu_mem_util=$GPU_MEM_UTIL max_num_batched_tokens=$MAX_NUM_BATCHED_TOKENS max_num_seqs=$MAX_NUM_SEQS hccl_buffsize=$HCCL_BUFFSIZE log=$log_file" >> "$log_file"
   ASCEND_RT_VISIBLE_DEVICES="$devs" nohup vllm serve "$WEIGHTS" \
     --host "$POD_IP" \
     --port "$port" \

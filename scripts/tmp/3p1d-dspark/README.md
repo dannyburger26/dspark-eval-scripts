@@ -58,3 +58,12 @@
 - 含义：`moe_distribute_dispatch_v2` 的 HCCL 通信窗口（由 `HCCL_BUFFSIZE` MB 决定，脚本默认 2048MB）< 该次 dispatch 需要的 `minWinSize`。P 在 pcp=16 下 profile 的每 rank token 数与 EP=16、topk=8、hidden=7168 组合，`max-num-batched-tokens=16384` 时约需 16×1632×8×7168×2B ≈ 3.0GB > 2GB，因此断言。
 - 处理：P 的 `--max-num-batched-tokens` 默认降到 **4096**（`get_pcp_profile_num_tokens` 算出的 profile tokens≈864，需求约 1.5GB < 2GB），并支持环境变量 `HCCL_BUFFSIZE`（默认 2048）覆盖；`start_3p1d.sh` 透传 `MAX_NUM_BATCHED_TOKENS` / `MAX_NUM_SEQS` / `HCCL_BUFFSIZE`。也可以保持 8192 token 而把 `HCCL_BUFFSIZE` 提到 4096（多占 2GB/卡显存）。
 - 若断言仍出现，继续降 `MAX_NUM_BATCHED_TOKENS`（2048）或升 `HCCL_BUFFSIZE`。
+
+
+## MooncakeConnector NHD requires exactly one KV head per TP rank（12-30 复现）
+
+- 现象：D 启动 register_kv_caches 时抛 `ValueError: MooncakeConnector NHD requires exactly one KV head per TP rank.`
+- 原因：target 285B 是 MLA（`model_config.use_mla=True`，单 latent KV head），`MooncakeConnector.get_required_kvcache_layout` 直接返回 `None`，KV cache 采用默认 NHD（LBNHC）；但 DSpark draft 是 GQA（16 KV heads/rank）且 tp=1，多 head NHD 走进了只允许 `heads==1` 的旧分支（`vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py` 的 `_get_transfer_block_shape`）。
+- 上游修复：vllm-ascend `e00aff5a785`（PR #27481，12-25）“Support equal-TP1 multi-head NHD PD transfers”，支持 P/D 均 TP1 的多 head NHD 整页传输；但当前容器是旧代码（ad4183f40），不能直接整包升级（含大量 285B 定制 patch）。
+- 规避（脚本默认）：P/D 同时设 `VLLM_KV_CACHE_LAYOUT=HND`（即 LBHNC）。target MLA 的单 head cache 在 LBNHC/LBHNC 下字节等价，draft GQA 走已有的 HND head-sharding 路径（P/D 都是 TP1 时两侧 16 head 对 16 head，整块搬运）。脚本默认 `VLLM_KV_CACHE_LAYOUT=HND`，可用同名环境变量覆盖；启动日志 `[P]/[D] ... kv_cache_layout=HND ...` 可核对。
+- 若 HND 路径仍有问题，再考虑把 `e00aff5a785` 的改动 cherry-pick 到本 fork（涉及 base_worker/pull_worker/push_worker/base_scheduler/metadata/connector 与 HiSparse，不是单文件 patch）。
