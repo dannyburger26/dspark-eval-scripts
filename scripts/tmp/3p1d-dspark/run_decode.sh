@@ -20,7 +20,7 @@ WEIGHTS="${WEIGHTS:-/hpfs/nlp/yangzhihao/ckpts/Xing4_0-285B/285b_dsa_indexshare_
 DRAFT_MODEL="${DRAFT_MODEL:-/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221/checkpoints/checkpoint_best}"
 SERVED_MODEL="${SERVED_MODEL:-TeleChat3-285B}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
-HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-2048}"
+HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-2560}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.96}"
 LOG_DIR="${LOG_DIR:-$DEPLOY/logs}"
 mkdir -p "$LOG_DIR"
