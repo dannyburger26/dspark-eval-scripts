@@ -60,3 +60,5 @@
 - P 三个 pod 组成一个 **dp=3, tp=1, pcp=16** 的 DP 组（每 pod rank 一个，EP=48）：每卡权重 dense 14.98 + experts 518.03/48=10.79 → **25.78 GiB**（余量 38 GiB）；
 - D 单 pod 用更高 TP 减少 dense 复制：`dp=1, tp=16` → dense 0.94 + experts 32.38 = **33.31 GiB**；或 `dp=2, tp=8` → 1.87+32.38=34.25 GiB；或 `dp=4, tp=4` → 3.75+32.38=36.13 GiB。
 - 若改用 mxfp4 权重 `/hpfs/huawei/yl/model/285b_indexshare_mtp-mxfp4-wq_b`（169.5 GB，dense 11.70 GB / experts 157.77 GB）并要 950 的 4 卡/节点原样：P `tp=1, pcp=4, dp=1`（EP=4）、D `dp=4, tp=1, pcp=1`（EP=4），每卡约 47.63 GiB；需加 `--quantization ascend`，并另写 4 卡版本的启动脚本（当前脚本默认 16 卡）。
+
+- **HCCL_OP_EXPANSION_MODE 不要用 CCU_SCHED**：那是 950 配置的值；A3（Atlas A3）上会报 `Config_Error_Invalid_Environment_Variable(EI0001): Value CCU_SCHED for environment variable HCCL_OP_EXPANSION_MODE is invalid. Expected value: Atlas A3: AI_CPU | AIV`，随后 `hcclGetRootInfo ... parameter error`、`WorkerProc initialization failed`。脚本已删除该 export，用默认值即可（A3 旧配置也没设它）。
