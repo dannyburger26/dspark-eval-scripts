@@ -4,7 +4,7 @@
 > - **P**：3 个 pod，每 pod 1 个实例，16 卡全用 → `tp=4, pcp=4, dp=1`，EP=16，端口 7100。
 > - **D**：1 个 pod，起 4 个 DP rank，每个 rank `tp=4`（4 卡）→ `tp=4, dp=4, pcp=1`，EP=16，端口 7600-7603，DP RPC 12362。
 > - 并发：引擎 `max_num_seqs=64`，回放 `CONCURRENT=64`。
-> - 代码：**MTP 用基础镜像代码（vllm-ascend `006059699` / vllm `0d296ae037`）**；**DSpark 用 per-group 之后的代码（vllm-ascend `b2a9d314b` / vllm `c2674acb8b`）**。四个 pod 的基础镜像是同一个 `vllm-ascend:vllm_v0.35.0_ascend_main_v2`；所谓“换镜像”在不用删 pod 的前提下等价于在 4 个 pod 内 `git fetch + git checkout -f` 到对应 commit（`deploy_code.sh` 完成）。
+> - 代码：**MTP 用基础镜像代码（vllm-ascend `006059699` / vllm `0d296ae037`）**；**DSpark 用 per-group 之后的代码（vllm-ascend `5af2620a2` / vllm `678841e064`（feat 分支纯 DSpark 基线））**。四个 pod 的基础镜像是同一个 `vllm-ascend:vllm_v0.35.0_ascend_main_v2`；所谓“换镜像”在不用删 pod 的前提下等价于在 4 个 pod 内 `git fetch + git checkout -f` 到对应 commit（`deploy_code.sh` 完成）。
 
 ## 文件
 
@@ -12,7 +12,7 @@
 |---|---|
 | `run_prefill.sh` | P 侧启动（由 start 调起；ARM=mtp/dspark 决定默认参数） |
 | `run_decode.sh` | D 侧启动（4 个 DP rank × TP4） |
-| `deploy_code.sh` | 4 个 pod 内切代码：`ARM=mtp` → 006059699/0d296ae037；`ARM=dspark` → b2a9d314b/c2674acb8b |
+| `deploy_code.sh` | 4 个 pod 内切代码：`ARM=mtp` → 006059699/0d296ae037；`ARM=dspark` → 5af2620a2/678841e064 |
 | `start_3p1d.sh` | 起 P×3 + D×4，等就绪，在 P0:8000 起 3P→4D 代理 |
 | `stop_3p1d.sh` | 只停 cwd 在本目录下的 vllm 进程 + pid 文件记录的 `pd_proxy.py`（按 PID，不 pkill） |
 | `status_3p1d.sh` | 查端口/进程/代码 commit/日志报错 |
@@ -21,7 +21,7 @@
 
 ## 两臂的具体配置
 
-| 项 | MTP5（基础镜像） | DSpark（per-group） |
+| 项 | MTP5（基础镜像） | DSpark（feat 5af2620a2） |
 |---|---|---|
 | 权重 | `/hpfs/huawei/yl/model/285b_indexshare_mtp-mxfp4-wq_b` | 同左 |
 | 量化 | `--quantization ascend` | 同左 |
@@ -96,7 +96,7 @@ sudo env ARM=mtp LIMIT=100 bash /hpfs/huawei/yfb/a5-sim-3p1d/replay_64.sh
 sudo env ARM=mtp LIMIT=300 bash /hpfs/huawei/yfb/a5-sim-3p1d/replay_64.sh
 ```
 
-### 3）切到 DSpark 臂（per-group 代码 b2a9d314b/c2674acb8b）
+### 3）切到 DSpark 臂（feat 分支代码 5af2620a2/678841e064）
 
 ```shell
 sudo bash /hpfs/huawei/yfb/a5-sim-3p1d/stop_3p1d.sh
