@@ -87,7 +87,9 @@ export PYTHON_ROOT="${PYTHON_ROOT:-/usr/local/python3.12.16}"
 export INSTALL_PATH="${INSTALL_PATH:-${PYTHON_ROOT}/lib/python3.12/site-packages/memcache_hybrid/}"
 export MMC_CONFIG_PATH="${MMC_CONFIG_PATH:-/mnt/tdsc-rw/huawei/yl/xing4.1_285B_TA/mmc}"
 export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-${MMC_CONFIG_PATH}/mmc-local.conf}"
-export LD_LIBRARY_PATH="${INSTALL_PATH}lib:${PYTHON_LIB_DIR:-}:${LD_LIBRARY_PATH:-}"
+export MEMCACHE_LIB_DIR="${MEMCACHE_LIB_DIR:-${INSTALL_PATH}lib}"
+export MEMFABRIC_LIB_DIR="${MEMFABRIC_LIB_DIR:-${PYTHON_ROOT}/lib/python3.12/site-packages/memfabric_hybrid/lib}"
+export LD_LIBRARY_PATH="${MEMCACHE_LIB_DIR}:${MEMFABRIC_LIB_DIR}:${PYTHON_LIB_DIR:-}:${LD_LIBRARY_PATH:-}"
 if [[ -z "${ASCEND_LOCAL_COMM_RES:-}" ]]; then export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'; fi
 
 if [[ "$ARM" == "dspark" ]]; then
@@ -100,6 +102,8 @@ else
 fi
 
 if [[ "$USE_ASCEND_STORE" == "1" ]]; then
+  export ACL_OP_INIT_MODE="${ACL_OP_INIT_MODE:-1}"
+  export ASCEND_ENABLE_USE_FABRIC_MEM="${ASCEND_ENABLE_USE_FABRIC_MEM:-1}"
   KV_CFG="{
     \"kv_connector\": \"MultiConnector\",
     \"kv_role\": \"kv_consumer\",

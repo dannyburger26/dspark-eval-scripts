@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# MemCache / MemFabric runtime env for A3 pods (source inside pod).
+export PYTHON_ROOT="${PYTHON_ROOT:-/usr/local/python3.12.16}"
+SITE_DIR="${SITE_DIR:-${PYTHON_ROOT}/lib/python3.12/site-packages}"
+export MEMCACHE_PKG_ROOT="${MEMCACHE_PKG_ROOT:-${SITE_DIR}/memcache_hybrid}"
+export MEMFABRIC_PKG_ROOT="${MEMFABRIC_PKG_ROOT:-${SITE_DIR}/memfabric_hybrid}"
+export INSTALL_PATH="${INSTALL_PATH:-${MEMCACHE_PKG_ROOT}/}"
+export MEMCACHE_LIB_DIR="${MEMCACHE_LIB_DIR:-${MEMCACHE_PKG_ROOT}/lib}"
+export MEMFABRIC_LIB_DIR="${MEMFABRIC_LIB_DIR:-${MEMFABRIC_PKG_ROOT}/lib}"
+export PYTHON_LIB_DIR="${PYTHON_LIB_DIR:-${PYTHON_ROOT}/lib}"
+export LD_LIBRARY_PATH="${MEMCACHE_LIB_DIR}:${MEMFABRIC_LIB_DIR}:${PYTHON_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export PYTHONHASHSEED=0
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+export ACL_OP_INIT_MODE="${ACL_OP_INIT_MODE:-1}"
+export ASCEND_ENABLE_USE_FABRIC_MEM="${ASCEND_ENABLE_USE_FABRIC_MEM:-1}"
