@@ -65,5 +65,5 @@
 - 现象：D 启动 register_kv_caches 时抛 `ValueError: MooncakeConnector NHD requires exactly one KV head per TP rank.`
 - 原因：target 285B 是 MLA（`model_config.use_mla=True`，单 latent KV head），`MooncakeConnector.get_required_kvcache_layout` 直接返回 `None`，KV cache 采用默认 NHD（LBNHC）；但 DSpark draft 是 GQA（16 KV heads/rank）且 tp=1，多 head NHD 走进了只允许 `heads==1` 的旧分支（`vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py` 的 `_get_transfer_block_shape`）。
 - 上游修复：vllm-ascend `e00aff5a785`（PR #27481，12-25）“Support equal-TP1 multi-head NHD PD transfers”，支持 P/D 均 TP1 的多 head NHD 整页传输；但当前容器是旧代码（ad4183f40），不能直接整包升级（含大量 285B 定制 patch）。
-- 规避（脚本默认）：P/D 同时设 `VLLM_KV_CACHE_LAYOUT=HND`（即 LBHNC）。target MLA 的单 head cache 在 LBNHC/LBHNC 下字节等价，draft GQA 走已有的 HND head-sharding 路径（P/D 都是 TP1 时两侧 16 head 对 16 head，整块搬运）。脚本默认 `VLLM_KV_CACHE_LAYOUT=HND`，可用同名环境变量覆盖；启动日志 `[P]/[D] ... kv_cache_layout=HND ...` 可核对。
-- 若 HND 路径仍有问题，再考虑把 `e00aff5a785` 的改动 cherry-pick 到本 fork（涉及 base_worker/pull_worker/push_worker/base_scheduler/metadata/connector 与 HiSparse，不是单文件 patch）。
+- 正确修复（已做）：把 `e00aff5a785` 的运行时改动 cherry-pick 到我们 fork 的 `ad4183f40` 上，提交 **`9ea8014b5`**，分支 `fix/tp1-multihead-nhd`（只含 mooncake base_worker/pull_worker/push_worker/base_scheduler/metadata/connector 6 个运行时文件；HiSparse/tests/docs 保持原样，避免引入与当前容器无关的改动）。部署时在 4 个 pod 内 `git fetch` 并 `git checkout -f 9ea8014b5` 后重启即可，不需要重建镜像。
+- 临时规避（未升级代码时）：P/D 同时设 `VLLM_KV_CACHE_LAYOUT=HND`（LBHNC），target MLA 字节等价、draft GQA 走已有 HND 路径。脚本默认已恢复为不设该变量（走默认 NHD，验证真正的 NHD 修复），仍可用同名环境变量强制 HND。
