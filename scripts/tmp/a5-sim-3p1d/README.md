@@ -54,7 +54,7 @@
 4. **A3 是 64GB 卡、eno0**，A5(950DT) 是 96GB 卡、bond4；绝对数值不可直接等同，重点看 MTP/DSpark 在同一 A3 拓扑下的相对差。
 5. 950 MTP5 的 `P block-size=32 / D=128` 保留；但 **A3 不支持 `FP8_ATTENTION`**（platform.py 的 `assert get_current_hardware_profile().supports(FP8_ATTENTION)`），因此 MTP 两臂的 KV dtype 改为不传（BF16 KV）。这是相对 A5 的已知差异。
 6. **DCP=16（两臂 P/D 均开），KV layout 不显式设置**：A3 64GB + BF16 下，P 无 DCP 时 262144 需 17.16 GiB KV、可用仅 6.47 GiB（估算最大 98816）；D 无 DCP 时 `capture_model` OOM。开启 DCP16 后 target MLA KV 按 16 卡切分，262144 可放下；这是相对 950（无 DCP）的已知差异。P 仍保留 `PCP=4`（`DCP = PCP*TP = 16`）。layout 由引擎自动解析，不再强制 BLHNC。
-7. **DSpark per-group 在 A3 上默认关闭（`VLLM_PER_GROUP_KV_POOLS=0`），且不设置 `ALLOW_SHARED_FALLBACK`**：保留 `PROMPT_LEN=65536`、`DEMAND_SCALE=0.5` 仅作 950 口径记录。实测不关时 P 每 rank 预算约 9.50 GB，而 per-group 64×65536 需要 39.32 GB（max_supported_concurrency=15），会直接 `InsufficientKVMemory`；且 `AscendStoreConnector` 不在 private-pool connector 白名单。A3 上先以 shared KV pool + AscendStoreConnector 验证。
+7. **DSpark per-group 在 A3 上默认关闭（`VLLM_PER_GROUP_KV_POOLS=0`），且不设置 `ALLOW_SHARED_FALLBACK`**：保留 `PROMPT_LEN=65536`、`DEMAND_SCALE=0.5` 仅作 950 口径记录。950（A5）的 P 日志实际是 `VLLM_PER_GROUP_KV_POOLS=1 but there is only one device KV cache group, so the shared pool stays`——per-group 在 A5 上也未真正启用；A3 因 DCP16 走 block-outer layout，target/draft 形成多个 device group，per-group 才真正尝试分配私有池。实测不关时 P 每 rank 预算约 9.50 GB，而 per-group 64×65536 需要 39.32 GB（max_supported_concurrency=15），直接 `InsufficientKVMemory`；且 `AscendStoreConnector` 不在 private-pool connector 白名单（`MultiConnector child 'AscendStoreConnector'` 会被拒绝）。因此 A3 上跑 950 对齐配置（含 AscendStoreConnector）时用 shared KV pool。若要真正启用私有池，只能去掉 AscendStoreConnector 并把 `PROMPT_LEN` 降到约 15360（保证并发长度变短，65536 下实际最多约 15 并发）或降低 `max_num_seqs`/换更大显存。
 
 ## 执行步骤（服务器，全部单行）
 
